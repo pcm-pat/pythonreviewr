@@ -1,0 +1,2938 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PyQuizzer — Python Final Exam Reviewer (Lessons 1–8)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&amp;family=Nunito:wght@500;600;700;800;900&amp;display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #1B1130;
+      --bg-elevated: #23163D;
+      --surface: #281A45;
+      --surface-hover: #312054;
+      --border: #3E2C66;
+      --primary: #8854C0;
+      --primary-hover: #9A66D1;
+      --primary-soft: rgba(136, 84, 192, 0.22);
+      --text: #F8F5FF;
+      --muted: #B9ACD6;
+      --code-bg: #120B21;
+      --code-text: #E9D8FD;
+      --opt-1: #2D70AE;
+      --opt-1-shadow: #1D4B76;
+      --opt-2: #2D9DA6;
+      --opt-2-shadow: #1D686E;
+      --opt-3: #D99216;
+      --opt-3-shadow: #915F0B;
+      --opt-4: #C94263;
+      --opt-4-shadow: #882840;
+      --correct: #00B875;
+      --correct-shadow: #007A4E;
+      --correct-soft: rgba(0, 184, 117, 0.16);
+      --wrong: #E23B3B;
+      --wrong-shadow: #9B2121;
+      --wrong-soft: rgba(226, 59, 59, 0.16);
+      --amber-soft: rgba(217, 146, 22, 0.18);
+      --radius: 16px;
+      --radius-sm: 10px;
+      --shadow: 0 10px 28px rgba(7, 3, 18, 0.38);
+      --font-ui: "Nunito", ui-rounded, "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    html[data-theme="light"] {
+      --bg: #F6F4FB;
+      --bg-elevated: #EFEAF8;
+      --surface: #FFFFFF;
+      --surface-hover: #F3EEFC;
+      --border: #DCD3EE;
+      --primary: #6E3AA8;
+      --primary-hover: #5D2E92;
+      --primary-soft: rgba(110, 58, 168, 0.12);
+      --text: #22153B;
+      --muted: #5F507D;
+      --code-bg: #1E1433;
+      --code-text: #F2EAFF;
+      --shadow: 0 8px 24px rgba(34, 21, 59, 0.08);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-ui);
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+
+    a { color: inherit; }
+
+    button, input {
+      font-family: inherit;
+    }
+
+    .hidden { display: none !important; }
+
+    /* Top Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+    }
+
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 900;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+      cursor: pointer;
+      border: none;
+      background: none;
+      color: var(--text);
+      padding: 4px 2px;
+    }
+
+    .brand-badge {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #8854C0, #C94263);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 1.05rem;
+      font-weight: 900;
+      box-shadow: 0 3px 0 rgba(0, 0, 0, 0.25);
+    }
+
+    .nav-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface);
+      padding: 4px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+    }
+
+    .nav-tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-weight: 800;
+      font-size: 0.9rem;
+      padding: 7px 14px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .nav-tab.active {
+      background: var(--primary);
+      color: #FFFFFF;
+    }
+
+    .nav-tab:hover:not(.active) {
+      color: var(--text);
+      background: var(--surface-hover);
+    }
+
+    .util-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .icon-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 7px 10px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: transform 0.1s ease, background 0.15s ease;
+      min-height: 36px;
+    }
+
+    .icon-btn:hover {
+      background: var(--surface-hover);
+    }
+
+    .icon-btn:active {
+      transform: translateY(1px);
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 18px 14px 96px;
+    }
+
+    /* Hero */
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+    }
+
+    .hero-top {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-size: clamp(1.35rem, 3.2vw, 1.95rem);
+      font-weight: 900;
+      line-height: 1.2;
+    }
+
+    .hero p {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.96rem;
+    }
+
+    .stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .stat-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 0.84rem;
+      font-weight: 800;
+    }
+
+    .stat-pill .val {
+      color: #FFD166;
+    }
+    html[data-theme="light"] .stat-pill .val {
+      color: #8F5B00;
+    }
+    .stat-pill.good .val { color: var(--correct); }
+    .stat-pill.miss .val { color: var(--wrong); }
+
+    /* Featured actions */
+    .action-row {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    @media (min-width: 720px) {
+      .action-row {
+        grid-template-columns: 1.7fr 1fr;
+      }
+    }
+
+    .featured-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+      box-shadow: var(--shadow);
+    }
+
+    .featured-card.mock {
+      background: linear-gradient(135deg, rgba(136, 84, 192, 0.28), rgba(45, 112, 174, 0.22));
+      border-color: rgba(136, 84, 192, 0.55);
+    }
+
+    .featured-title {
+      font-size: 1.1rem;
+      font-weight: 900;
+      margin: 0;
+    }
+
+    .featured-sub {
+      font-size: 0.88rem;
+      color: var(--muted);
+      margin: 2px 0 0;
+    }
+
+    .length-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .pill-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text);
+      font-weight: 800;
+      font-size: 0.82rem;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .pill-btn.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    .btn {
+      border: none;
+      border-radius: 12px;
+      padding: 12px 16px;
+      font-weight: 800;
+      font-size: 0.95rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: transform 0.08s ease, filter 0.15s ease;
+      min-height: 46px;
+    }
+
+    .btn:active:not(:disabled) {
+      transform: translateY(2px);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+      box-shadow: 0 4px 0 #5C328A;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+
+    .btn-amber {
+      background: var(--opt-3);
+      color: #fff;
+      box-shadow: 0 4px 0 var(--opt-3-shadow);
+    }
+
+    .btn-green {
+      background: var(--correct);
+      color: #fff;
+      box-shadow: 0 4px 0 var(--correct-shadow);
+    }
+
+    .btn-ghost {
+      background: var(--bg-elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-ghost:hover:not(:disabled) { background: var(--surface-hover); }
+
+    .btn-danger-ghost {
+      background: transparent;
+      color: var(--wrong);
+      border: 1px solid rgba(226, 59, 59, 0.45);
+    }
+
+    /* Settings strip */
+    .settings-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      margin-bottom: 18px;
+      font-size: 0.88rem;
+      font-weight: 700;
+    }
+
+    .toggle-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      padding: 6px 11px;
+      border-radius: 999px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .toggle-chip input {
+      accent-color: var(--primary);
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+    }
+
+    /* Lesson Grid */
+    .lesson-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+
+    @media (min-width: 640px) {
+      .lesson-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+
+    @media (min-width: 1024px) {
+      .lesson-grid {
+        grid-template-columns: repeat(4, 1fr);
+      }
+    }
+
+    .lesson-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+      box-shadow: var(--shadow);
+      transition: transform 0.14s ease, border-color 0.14s ease;
+    }
+
+    .lesson-card:hover {
+      transform: translateY(-2px);
+      border-color: var(--primary);
+    }
+
+    .lesson-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .lesson-badge {
+      background: var(--primary-soft);
+      color: #D9BEFF;
+      font-weight: 900;
+      font-size: 0.78rem;
+      padding: 4px 9px;
+      border-radius: 8px;
+      letter-spacing: 0.03em;
+    }
+    html[data-theme="light"] .lesson-badge {
+      color: var(--primary);
+    }
+
+    .reviewed-dot {
+      font-size: 0.76rem;
+      font-weight: 800;
+      color: var(--correct);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .lesson-title {
+      font-weight: 900;
+      font-size: 1rem;
+      line-height: 1.25;
+      margin: 4px 0 0;
+    }
+
+    .lesson-hook {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin: 4px 0 0;
+    }
+
+    .progress-wrap {
+      margin-top: 4px;
+    }
+
+    .progress-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.76rem;
+      font-weight: 800;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .progress-track {
+      height: 8px;
+      background: var(--bg-elevated);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--primary), var(--correct));
+      border-radius: 999px;
+      transition: width 0.3s ease;
+    }
+
+    .lesson-actions {
+      display: grid;
+      grid-template-columns: 1.5fr 1fr;
+      gap: 7px;
+      margin-top: 4px;
+    }
+
+    .lesson-actions .btn {
+      padding: 9px 10px;
+      font-size: 0.83rem;
+      min-height: 40px;
+    }
+
+    .home-footer {
+      margin-top: 24px;
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Quiz Arena */
+    .quiz-timer-track {
+      position: sticky;
+      top: 57px;
+      z-index: 30;
+      height: 6px;
+      background: var(--border);
+      width: 100%;
+      overflow: hidden;
+    }
+
+    .quiz-timer-fill {
+      height: 100%;
+      width: 100%;
+      background: linear-gradient(90deg, #00B875, #FFD166, #E23B3B);
+      transition: width 0.1s linear;
+    }
+
+    .quiz-topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    .quiz-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .q-pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 0.84rem;
+      font-weight: 800;
+    }
+
+    .q-pill.streak {
+      background: rgba(255, 145, 0, 0.18);
+      border-color: rgba(255, 145, 0, 0.45);
+      color: #FFD166;
+    }
+    html[data-theme="light"] .q-pill.streak {
+      color: #9A5400;
+    }
+
+    .seg-bar {
+      display: flex;
+      gap: 4px;
+      margin-bottom: 16px;
+    }
+
+    .seg {
+      flex: 1;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--border);
+      transition: background 0.2s ease;
+    }
+
+    .seg.right { background: var(--correct); }
+    .seg.wrong { background: var(--wrong); }
+    .seg.current { background: var(--primary); }
+
+    .question-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px 18px;
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+    }
+
+    .question-tag {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 900;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+
+    .question-text {
+      margin: 0;
+      font-size: clamp(1.08rem, 2.5vw, 1.38rem);
+      font-weight: 800;
+      line-height: 1.35;
+    }
+
+    .code-block {
+      margin: 14px 0 0;
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: var(--font-mono);
+      font-size: 0.88rem;
+      padding: 13px 15px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      overflow-x: auto;
+      white-space: pre;
+      line-height: 1.5;
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+
+    /* Quizizz Answer Tiles */
+    .options-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+
+    @media (min-width: 720px) {
+      .options-grid {
+        grid-template-columns: repeat(2, 1fr);
+        gap: 14px;
+      }
+    }
+
+    .opt-tile {
+      position: relative;
+      border: 2px solid transparent;
+      border-radius: 14px;
+      padding: 16px 16px 16px 50px;
+      min-height: 62px;
+      color: #FFFFFF;
+      text-align: left;
+      font-size: 0.98rem;
+      font-weight: 800;
+      line-height: 1.35;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      transition: transform 0.1s ease, opacity 0.2s ease, background 0.18s ease, box-shadow 0.18s ease;
+    }
+
+    .opt-tile[data-color="0"] { background: var(--opt-1); box-shadow: 0 5px 0 var(--opt-1-shadow); }
+    .opt-tile[data-color="1"] { background: var(--opt-2); box-shadow: 0 5px 0 var(--opt-2-shadow); }
+    .opt-tile[data-color="2"] { background: var(--opt-3); box-shadow: 0 5px 0 var(--opt-3-shadow); }
+    .opt-tile[data-color="3"] { background: var(--opt-4); box-shadow: 0 5px 0 var(--opt-4-shadow); }
+
+    .opt-tile:hover:not(:disabled) {
+      filter: brightness(1.07);
+      transform: translateY(-1px);
+    }
+
+    .opt-tile:active:not(:disabled) {
+      transform: translateY(2px);
+    }
+
+    .opt-tile:disabled {
+      cursor: default;
+    }
+
+    .opt-key {
+      position: absolute;
+      left: 12px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: rgba(0, 0, 0, 0.25);
+      display: grid;
+      place-items: center;
+      font-size: 0.85rem;
+      font-weight: 900;
+    }
+
+    .opt-badge {
+      display: none;
+      font-size: 0.72rem;
+      font-weight: 900;
+      letter-spacing: 0.04em;
+      background: rgba(0, 0, 0, 0.28);
+      padding: 4px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .opt-tile.dimmed {
+      opacity: 0.34;
+    }
+
+    .opt-tile.is-correct {
+      background: var(--correct) !important;
+      box-shadow: 0 5px 0 var(--correct-shadow) !important;
+      border-color: #FFFFFF;
+      opacity: 1 !important;
+      animation: popIn 0.28s ease;
+    }
+
+    .opt-tile.is-correct .opt-badge {
+      display: inline-block;
+    }
+
+    .opt-tile.is-wrong {
+      background: var(--wrong) !important;
+      box-shadow: 0 5px 0 var(--wrong-shadow) !important;
+      border-color: #FFFFFF;
+      opacity: 1 !important;
+      animation: shakeX 0.36s ease;
+    }
+
+    .opt-tile.is-wrong .opt-badge {
+      display: inline-block;
+    }
+
+    @keyframes popIn {
+      0% { transform: scale(1); }
+      45% { transform: scale(1.03); }
+      100% { transform: scale(1); }
+    }
+
+    @keyframes shakeX {
+      0%, 100% { transform: translateX(0); }
+      20% { transform: translateX(-6px); }
+      40% { transform: translateX(6px); }
+      60% { transform: translateX(-4px); }
+      80% { transform: translateX(4px); }
+    }
+
+    @keyframes slideUp {
+      from { transform: translateY(16px); opacity: 0; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+
+    /* Feedback Banner */
+    .feedback-banner {
+      margin-top: 18px;
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: var(--shadow);
+      animation: slideUp 0.2s ease;
+    }
+
+    @media (min-width: 720px) {
+      .feedback-banner {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+      }
+    }
+
+    .feedback-banner.correct {
+      background: var(--correct-soft);
+      border: 2px solid var(--correct);
+    }
+
+    .feedback-banner.wrong {
+      background: var(--wrong-soft);
+      border: 2px solid var(--wrong);
+    }
+
+    .fb-title {
+      font-size: 1.08rem;
+      font-weight: 900;
+      margin: 0 0 4px;
+    }
+
+    .feedback-banner.correct .fb-title { color: var(--correct); }
+    .feedback-banner.wrong .fb-title { color: #FF7B7B; }
+    html[data-theme="light"] .feedback-banner.wrong .fb-title { color: #B42318; }
+
+    .fb-exp {
+      margin: 0;
+      font-size: 0.92rem;
+      color: var(--text);
+    }
+
+    /* Results View */
+    .results-hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px 18px;
+      text-align: center;
+      box-shadow: var(--shadow);
+      margin-bottom: 18px;
+    }
+
+    .score-ring {
+      width: 118px;
+      height: 118px;
+      border-radius: 50%;
+      margin: 0 auto 12px;
+      background: conic-gradient(var(--correct) calc(var(--pct) * 1%), var(--border) 0);
+      display: grid;
+      place-items: center;
+    }
+
+    .score-ring-inner {
+      width: 94px;
+      height: 94px;
+      border-radius: 50%;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .score-ring-pct {
+      font-size: 1.65rem;
+      font-weight: 900;
+      line-height: 1;
+    }
+
+    .score-ring-sub {
+      font-size: 0.72rem;
+      font-weight: 800;
+      color: var(--muted);
+    }
+
+    .results-stats {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 14px 0 18px;
+    }
+
+    .results-actions {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .review-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .review-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 5px solid var(--correct);
+      border-radius: 12px;
+      padding: 13px 15px;
+    }
+
+    .review-item.wrong {
+      border-left-color: var(--wrong);
+    }
+
+    .review-q {
+      font-weight: 800;
+      margin: 0 0 6px;
+      font-size: 0.96rem;
+    }
+
+    .review-ans {
+      font-size: 0.87rem;
+      margin: 2px 0;
+    }
+
+    .review-exp {
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin: 6px 0 0;
+    }
+
+    /* Notes View */
+    .notes-toolbar {
+      position: sticky;
+      top: 57px;
+      z-index: 25;
+      background: var(--bg);
+      padding: 10px 0 12px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .chip-row {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+      scrollbar-width: thin;
+    }
+
+    .note-chip {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 800;
+      font-size: 0.82rem;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .note-chip.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #FFFFFF;
+    }
+
+    .search-input {
+      width: 100%;
+      padding: 10px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.93rem;
+      font-weight: 600;
+      outline: none;
+    }
+
+    .search-input:focus {
+      border-color: var(--primary);
+    }
+
+    .note-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow);
+    }
+
+    .note-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .note-card h2 {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 900;
+    }
+
+    .note-card h3 {
+      margin: 14px 0 6px;
+      font-size: 1rem;
+      font-weight: 800;
+      color: #D9BEFF;
+    }
+    html[data-theme="light"] .note-card h3 {
+      color: var(--primary);
+    }
+
+    .note-card ul {
+      margin: 6px 0 10px;
+      padding-left: 20px;
+    }
+
+    .note-card li {
+      margin-bottom: 5px;
+      font-size: 0.92rem;
+    }
+
+    .hook-box {
+      background: var(--amber-soft);
+      border-left: 4px solid var(--opt-3);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.9rem;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+
+    .note-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin: 10px 0;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+      min-width: 480px;
+    }
+
+    th, td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--bg-elevated);
+      font-weight: 900;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button class="brand" type="button" onclick="showView('home')" aria-label="PyQuizzer Home">
+        <span class="brand-badge">Py</span>
+        <span>PyQuizzer</span>
+      </button>
+
+      <nav class="nav-tabs" aria-label="Main navigation">
+        <button class="nav-tab active" id="tab-home" type="button" onclick="showView('home')">Home / Quiz</button>
+        <button class="nav-tab" id="tab-notes" type="button" onclick="showView('notes')">Notes &amp; Cheat Sheet</button>
+      </nav>
+
+      <div class="util-actions">
+        <button class="icon-btn" id="btn-sound" type="button" onclick="toggleSound()" title="Toggle sound effects">🔊</button>
+        <button class="icon-btn" id="btn-theme" type="button" onclick="toggleTheme()" title="Toggle light/dark theme">☀️</button>
+        <button class="icon-btn" type="button" onclick="downloadSelfHTML()" title="Save offline HTML file">⬇ Save .HTML</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="quiz-timer-track hidden" id="timer-track">
+    <div class="quiz-timer-fill" id="timer-fill"></div>
+  </div>
+
+  <main class="container">
+    <!-- HOME VIEW -->
+    <section id="view-home">
+      <div class="hero">
+        <div class="hero-top">
+          <div>
+            <h1>Python Final Exam Reviewer — Lessons 1–8</h1>
+            <p>Quizizz-style multiple choice reviewer with instant right-answer feedback, explanations, code tracing, and full study notes. Works offline on laptop &amp; phone.</p>
+          </div>
+          <div class="stats-row" id="hero-stats"></div>
+        </div>
+      </div>
+
+      <div class="action-row">
+        <div class="featured-card mock">
+          <div>
+            <h2 class="featured-title">🎯 All Lessons Mock Exam</h2>
+            <p class="featured-sub">Mix questions randomly across Lessons 1–8 to simulate the final exam.</p>
+          </div>
+          <div class="length-pills" id="mock-length-pills">
+            <button type="button" class="pill-btn" data-len="10">10 Qs</button>
+            <button type="button" class="pill-btn active" data-len="20">20 Qs</button>
+            <button type="button" class="pill-btn" data-len="40">40 Qs</button>
+            <button type="button" class="pill-btn" data-len="72">All 72</button>
+          </div>
+          <button type="button" class="btn btn-primary" onclick="startMockExam()">Start Mock Exam →</button>
+        </div>
+
+        <div class="featured-card">
+          <div>
+            <h2 class="featured-title">🔁 Retry Missed Questions</h2>
+            <p class="featured-sub" id="missed-sub">Questions you get wrong are saved here until you answer them right.</p>
+          </div>
+          <button type="button" class="btn btn-amber" id="btn-retry-missed" onclick="startMissedQuiz()">Retry Missed (0)</button>
+        </div>
+      </div>
+
+      <div class="settings-strip">
+        <span style="color: var(--muted); font-size: 0.82rem;">Quiz Settings:</span>
+        <label class="toggle-chip">
+          <input type="checkbox" id="opt-timer" onchange="updateSetting('timerOn', this.checked)">
+          <span>Timer (20s/q)</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="opt-shuffle" onchange="updateSetting('shuffleOptions', this.checked)">
+          <span>Shuffle Options</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="opt-autoadvance" onchange="updateSetting('autoAdvance', this.checked)">
+          <span>Auto-advance</span>
+        </label>
+      </div>
+
+      <div class="lesson-grid" id="lesson-grid"></div>
+
+      <div class="home-footer">
+        <button type="button" class="btn btn-ghost" onclick="showView('notes')">📖 Open Full Study Notes &amp; Cheat Sheet</button>
+        <button type="button" class="btn btn-danger-ghost" onclick="confirmReset()">Reset Progress</button>
+      </div>
+    </section>
+
+    <!-- QUIZ ARENA VIEW -->
+    <section id="view-quiz" class="hidden">
+      <div class="quiz-topbar">
+        <button type="button" class="btn btn-ghost" style="padding: 8px 12px; min-height: 38px;" onclick="exitQuiz()">← Back</button>
+        <div class="quiz-meta">
+          <span class="q-pill" id="quiz-progress-text">1 / 9</span>
+          <span class="q-pill" id="quiz-score-text">Score: 0</span>
+          <span class="q-pill streak" id="quiz-streak-text">🔥 0 Streak</span>
+        </div>
+      </div>
+
+      <div class="seg-bar" id="seg-bar"></div>
+
+      <div class="question-card">
+        <div class="question-tag" id="question-tag">L1 • Concept</div>
+        <h2 class="question-text" id="question-text"></h2>
+        <pre class="code-block hidden" id="question-code"></pre>
+      </div>
+
+      <div class="options-grid" id="options-grid"></div>
+
+      <div class="feedback-banner hidden" id="feedback-banner">
+        <div>
+          <p class="fb-title" id="fb-title"></p>
+          <p class="fb-exp" id="fb-exp"></p>
+        </div>
+        <button type="button" class="btn btn-primary" id="btn-next-q" onclick="nextQuestion()" style="min-width: 170px;">Next Question →</button>
+      </div>
+    </section>
+
+    <!-- RESULTS VIEW -->
+    <section id="view-results" class="hidden">
+      <div class="results-hero">
+        <div class="score-ring" id="score-ring" style="--pct: 0;">
+          <div class="score-ring-inner">
+            <span class="score-ring-pct" id="res-pct">0%</span>
+            <span class="score-ring-sub">Accuracy</span>
+          </div>
+        </div>
+        <h2 id="res-grade" style="margin: 0 0 4px; font-size: 1.55rem; font-weight: 900;"></h2>
+        <p id="res-subtitle" style="margin: 0; color: var(--muted); font-size: 0.95rem;"></p>
+
+        <div class="results-stats" id="res-stats"></div>
+
+        <div class="results-actions">
+          <button type="button" class="btn btn-amber hidden" id="btn-res-retry-missed" onclick="retryRunMissed()">Retry Missed from This Run</button>
+          <button type="button" class="btn btn-primary" onclick="playAgain()">Play Again</button>
+          <button type="button" class="btn btn-ghost" id="btn-res-notes" onclick="openResultsNotes()">Read Lesson Notes</button>
+          <button type="button" class="btn btn-ghost" onclick="showView('home')">Back to Home</button>
+        </div>
+      </div>
+
+      <h3 style="margin: 0 0 10px; font-weight: 900;">Answer Review</h3>
+      <div class="review-list" id="review-list"></div>
+    </section>
+
+    <!-- NOTES & CHEAT SHEET VIEW -->
+    <section id="view-notes" class="hidden">
+      <div class="notes-toolbar">
+        <div class="chip-row" id="notes-chips"></div>
+        <input type="search" class="search-input" id="notes-search" placeholder="Search notes, keywords, errors, modes (e.g., complex, leap year, strip, 0b)..." oninput="renderNotes()">
+      </div>
+      <div id="notes-content"></div>
+    </section>
+  </main>
+
+  <script>
+    // Capture clean initial HTML before any dynamic rendering so "Save .HTML" stays lightweight and clean.
+    const INITIAL_HTML_SNAPSHOT = "<!DOCTYPE html>\n" + document.documentElement.outerHTML;
+    const STORAGE_KEY = "pyquizzer_itec301_v1";
+
+    const LESSONS = [
+      { id: 1, code: "L1", title: "Introduction to Python", hook: "G-1991, Readability, Indentation, Interpreter" },
+      { id: 2, code: "L2", title: "Data Types, Variables, Literals & Conversions", hook: "Everything is an object; PVM cleans up old values; bin/oct/hex give 0b/0o/0x strings." },
+      { id: 3, code: "L3", title: "Expressions, Precedence, Input & Scope", hook: "PEMDAS-L, / is ALWAYS float in Python 3, input() is ALWAYS string, Local shadows Global." },
+      { id: 4, code: "L4", title: "Conditional Statements", hook: "and = INSIDE range, or = OUTSIDE range. complex hates < >. UPPERCASE beats lowercase!" },
+      { id: 5, code: "L5", title: "Loops (while and for)", hook: "range() NEVER includes stop; break cancels else; continue skips 1 turn; pass fills empty loop." },
+      { id: 6, code: "L6", title: "Functions", hook: "def BEFORE calling; runs ONLY when called; default param = fallback; comma = multi-return." },
+      { id: 7, code: "L7", title: "Web Scraping 101", hook: "requests GETS (200=OK), BeautifulSoup FINDS (class_!), pandas TABLES (index=False)." },
+      { id: 8, code: "L8", title: "File Handling in Python (ITEC 301)", hook: "RAM forgets, Disk remembers. .py → Compiler → .pyc → PVM. 'w' wipes, 'a' adds, with auto-closes." }
+    ];
+
+    // Full 72-question multiple-choice bank (9 per lesson)
+    const QUESTIONS = [
+      // Lesson 1
+      { id: "q1", lesson: 1, tag: "Concept", q: "Who created Python, and when was it released?", options: ["Guido van Rossum, 1991", "Dennis Ritchie, 1972", "James Gosling, 1995", "Bjarne Stroustrup, 1985"], answer: 0, exp: "Python was created by Guido van Rossum and released in 1991." },
+      { id: "q2", lesson: 1, tag: "Syntax", q: "How does Python define a block of code (scope) for loops, functions, and classes?", options: ["Indentation (whitespace)", "Curly brackets {}", "Semicolons ;", "begin / end keywords"], answer: 0, exp: "Unlike C/Java which use {}, Python uses leading whitespace (indentation) to define scope." },
+      { id: "q3", lesson: 1, tag: "Exam Trap", q: "What error occurs if you skip required indentation after an if statement?", options: ["IndentationError: expected an indented block", "TypeError", "NameError", "ValueError"], answer: 0, exp: "Skipping indentation is a syntax error: IndentationError: expected an indented block." },
+      { id: "q4", lesson: 1, tag: "Syntax", q: "What is the minimum number of spaces for Python indentation, and what is the most common standard?", options: ["Minimum 1 space, most common is 4 spaces", "Minimum 2 spaces, common 8", "Strictly 4 spaces only", "Minimum 1 tab only"], answer: 0, exp: "You need at least 1 space for a block, and 4 spaces is the standard convention." },
+      { id: "q5", lesson: 1, tag: "Concept", q: "What happens when you run a = 4 followed by A = \"Sally\"?", code: 'a = 4\nA = "Sally"', options: ["Two separate variables exist because Python is case-sensitive", "A overwrites a", "Raises SyntaxError", "Converts 4 to \"4\""], answer: 0, exp: "Python variable names are case-sensitive, so a and A are completely distinct variables." },
+      { id: "q6", lesson: 1, tag: "Code Trace", q: "What does type(5) return in Python?", options: ["<class 'int'>", "int", "<type 'number'>", "integer"], answer: 0, exp: "Everything in Python is an object belonging to a class, so type(5) prints <class 'int'>." },
+      { id: "q7", lesson: 1, tag: "Code Trace", q: "What does float(3) evaluate to?", options: ["3.0", "3", "'3.0'", "Raises TypeError"], answer: 0, exp: "Casting an integer with float(3) produces the floating-point value 3.0." },
+      { id: "q8", lesson: 1, tag: "Exam Trap", q: "Which statement about multiline comments in Python is TRUE?", options: ["Python has no official multiline comment syntax; use # per line or an unassigned \"\"\"...\"\"\" string", "Use /* ... */", "Use // ... //", "Triple quotes always work even when assigned to a variable"], answer: 0, exp: "Python ignores unassigned triple-quoted strings, so they act as informal multiline comments alongside repeated # lines." },
+      { id: "q9", lesson: 1, tag: "Concept", q: "What file extension and command run a saved Python script from the terminal?", options: [".py and python myfile.py", ".pt and run myfile.pt", ".py and compile myfile.py", ".python and exec myfile"], answer: 0, exp: "Save Python scripts with a .py extension and run them using python myfile.py." },
+
+      // Lesson 2
+      { id: "q10", lesson: 2, tag: "Concept", q: "Which group contains ONLY mutable Python data types?", options: ["list, bytearray, dict", "int, float, tuple", "list, tuple, str", "bytes, dict, bool"], answer: 0, exp: "list, bytearray, and dict can be modified in place. int, float, tuple, str, and bytes are immutable." },
+      { id: "q11", lesson: 2, tag: "Concept", q: "If a = 125 and then a = 200, what happens to the old value 125?", code: "a = 125\na = 200", options: ["It is garbage collected by the Python Virtual Machine (PVM)", "It is overwritten in place", "It causes a MemoryError", "It stays locked in RAM permanently"], answer: 0, exp: "Numbers are immutable; a points to the new object 200 and the PVM garbage-collects 125." },
+      { id: "q12", lesson: 2, tag: "Exam Trap", q: "Which variable name (identifier) is VALID in Python?", options: ["_id", "1stPlace", "user-name", "price$"], answer: 0, exp: "Identifiers may only use letters, digits, and underscores, and cannot start with a digit." },
+      { id: "q13", lesson: 2, tag: "Exam Trap", q: "Which numeric literal syntax is INVALID in Python?", options: ["f = 0b125", "x = 12_520", "c = 5_1 + 4_3j", "z = 0b101 + 6j"], answer: 0, exp: "Binary (0b) only allows digits 0 and 1, so 0b125 fails because 2 and 5 are not binary digits." },
+      { id: "q14", lesson: 2, tag: "Code Trace", q: "What does bin(16)[2:] return?", options: ["'10000'", "'0b10000'", "16", "'0o20'"], answer: 0, exp: "bin(16) returns '0b10000'. Slicing [2:] removes the two-character '0b' prefix." },
+      { id: "q15", lesson: 2, tag: "Code Trace", q: "What does int('0b1111', 2) return?", options: ["15", "'15'", "16", "ValueError"], answer: 0, exp: "Passing base 2 parses binary 1111 into decimal integer 15 (8 + 4 + 2 + 1)." },
+      { id: "q16", lesson: 2, tag: "Concept", q: "Which function converts 235 to '0xeb'?", options: ["hex(235)", "oct(235)", "bin(235)", "base16(235)"], answer: 0, exp: "hex() converts integers to lowercase hexadecimal strings with a '0x' prefix." },
+      { id: "q17", lesson: 2, tag: "Code Trace", q: "What does bool(0 + 0j) evaluate to?", options: ["False", "True", "0", "TypeError"], answer: 0, exp: "Zero values (including 0 + 0j) are falsy, so bool(0 + 0j) returns False." },
+      { id: "q18", lesson: 2, tag: "Exam Trap", q: "How do you properly convert binary user input like '0b101' into an integer 5?", options: ["int(input(\"Enter price: \"), 2)", "int(input(\"Enter price: \"))", "bin(input(\"Enter price: \"))", "float(input(\"Enter price: \"), 2)"], answer: 0, exp: "input() returns a string; pass base 2 as the second argument to int(..., 2) to parse binary." },
+
+      // Lesson 3
+      { id: "q19", lesson: 3, tag: "Concept", q: "How many reserved keywords (listed in Lesson 3) cannot be used as variable names in Python?", options: ["33", "28", "42", "16"], answer: 0, exp: "Lesson 3 lists the 33 Python reserved keywords such as False, None, True, def, global, return, etc." },
+      { id: "q20", lesson: 3, tag: "Concept", q: "In Python operator precedence, what is evaluated FIRST (after parentheses)?", options: ["Exponentiation (**)", "Multiplication (*)", "Addition (+)", "Modulo (%)"], answer: 0, exp: "Precedence order: () → ** → * / % → + - → Left to Right." },
+      { id: "q21", lesson: 3, tag: "Code Trace", q: "1 + 2 ** 3 / 4 * 5 evaluates to:", code: "1 + 2 ** 3 / 4 * 5", options: ["11.0", "11", "16.25", "1.4"], answer: 0, exp: "2**3 = 8, 8/4 = 2.0 (float!), 2.0*5 = 10.0, 1 + 10.0 = 11.0." },
+      { id: "q22", lesson: 3, tag: "Exam Trap", q: "In Python 3, what is the output of 10 / 2?", options: ["5.0", "5", "'5.0'", "TypeError"], answer: 0, exp: "In Python 3, true division (/) ALWAYS produces a float." },
+      { id: "q23", lesson: 3, tag: "Code Trace", q: "What does 23 % 5 return?", options: ["3", "4", "4.6", "5"], answer: 0, exp: "Modulo (%) returns the remainder: 23 divided by 5 is 4 remainder 3." },
+      { id: "q24", lesson: 3, tag: "Code Trace", q: "Given x = 0.6, what is x after x = 3.9 * x * (1 - x)?", code: "x = 0.6\nx = 3.9 * x * (1 - x)", options: ["0.936", "0.6", "2.34", "1.56"], answer: 0, exp: "RHS evaluates first: 3.9 * 0.6 * 0.4 = 0.936, then replaces x." },
+      { id: "q25", lesson: 3, tag: "Exam Trap", q: "What error happens when you run '123' + 1?", options: ["TypeError", "ValueError", "SyntaxError", "NameError"], answer: 0, exp: "Python refuses to implicitly add a str and an int, raising TypeError." },
+      { id: "q26", lesson: 3, tag: "Exam Trap", q: "What error happens when you run int('hello bob')?", options: ["ValueError", "TypeError", "KeyError", "IndentationError"], answer: 0, exp: "The type (str) is allowed, but 'hello bob' is not valid digits — so int() raises ValueError." },
+      { id: "q27", lesson: 3, tag: "Concept", q: "Inside a function, what keyword lets you modify an existing global variable instead of creating a local shadow?", options: ["global", "outer", "static", "export"], answer: 0, exp: "Declaring global x inside a function links x to the outer global variable." },
+
+      // Lesson 4
+      { id: "q28", lesson: 4, tag: "Concept", q: "Which logical operator is best for checking INSIDE a range (0 <= marks <= 100) and short-circuits on the first False?", options: ["and", "or", "not", "in"], answer: 0, exp: "and requires ALL conditions to be True, so it stops immediately if the first condition is False." },
+      { id: "q29", lesson: 4, tag: "Exam Trap", q: "What happens when you evaluate (2 + 3j) < (4 + 5j)?", options: ["Raises an error (TypeError) — complex only supports == and !=", "Returns True", "Returns False", "Compares real parts only"], answer: 0, exp: "Complex numbers have real and imaginary parts, so ordering (<, <=, >, >=) is undefined and raises TypeError." },
+      { id: "q30", lesson: 4, tag: "Exam Trap", q: "What does \"brazil\" < \"Brazil\" evaluate to?", options: ["False (uppercase letters have lower values than lowercase)", "True (identical letters ignore case)", "True (b < B)", "Raises ValueError"], answer: 0, exp: "In ASCII/Unicode order, uppercase letters (65–90) come BEFORE lowercase letters (97–122)." },
+      { id: "q31", lesson: 4, tag: "Code Trace", q: "What does \"Brazil\" < \"Bracket\" evaluate to?", options: ["False", "True", "Raises TypeError", "None"], answer: 0, exp: "Both start with 'Bra'; 'z' comes after 'c', so 'Bracket' < 'Brazil'." },
+      { id: "q32", lesson: 4, tag: "Concept", q: "In Python boolean truthiness, which numeric value evaluates to False?", options: ["0", "-5", "1", "-1"], answer: 0, exp: "0 is False; any non-zero number (positive or negative) is True." },
+      { id: "q33", lesson: 4, tag: "Concept", q: "When checking a == 10 or b == 20, if a == 10 is True, what does Python do next?", options: ["Stops immediately (short-circuits) and returns True", "Still checks b == 20", "Flips the result", "Raises a warning"], answer: 0, exp: "or short-circuits: once the first operand is True, the whole expression is guaranteed True." },
+      { id: "q34", lesson: 4, tag: "Concept", q: "Why does if gender == 'm' or gender == 'M': NOT need int() or float() typecasting?", options: ["input() already returns a string (str)", "Python ignores quotes", "== converts everything to str", "or automatically casts chars"], answer: 0, exp: "input() always returns a str, so comparing directly against 'm' or 'M' already matches types." },
+      { id: "q35", lesson: 4, tag: "Code Trace", q: "According to the Leap Year code in Lesson 4, what happens for year 1900?", code: "if year % 100 == 0:\n    if year % 400 == 0: print('leap year')\n    else: print('not a leap year')\nelif year % 4 == 0: print('leap year')\nelse: print('not a leap year')", options: ["not a leap year (divisible by 100, NOT by 400)", "leap year (divisible by 4)", "leap year (century years always qualify)", "Raises ZeroDivisionError"], answer: 0, exp: "1900 % 100 == 0, so it checks 1900 % 400 == 0 (False) and prints 'not a leap year'." },
+      { id: "q36", lesson: 4, tag: "Concept", q: "Which statement about elif is TRUE?", options: ["It replaces nested else: if blocks and behaves like switch-case", "It can run without an if", "It executes even if the if was True", "It skips indentation rules"], answer: 0, exp: "elif cleanly replaces nested else: if ladders and executes only when earlier branches were False." },
+
+      // Lesson 5
+      { id: "q37", lesson: 5, tag: "Code Trace", q: "What does for x in range(2, 6): print(x) print?", code: "for x in range(2, 6):\n    print(x)", options: ["2, 3, 4, 5", "2, 3, 4, 5, 6", "0, 1, 2, 3, 4, 5", "3, 4, 5, 6"], answer: 0, exp: "range(start, stop) NEVER includes the stop value, so range(2, 6) yields 2, 3, 4, 5." },
+      { id: "q38", lesson: 5, tag: "Code Trace", q: "What does list(range(2, 30, 3)) end with?", options: ["29", "30", "26", "32"], answer: 0, exp: "Stepping by 3 from 2: 2, 5, 8, 11, 14, 17, 20, 23, 26, 29." },
+      { id: "q39", lesson: 5, tag: "Exam Trap", q: "What does this loop print when break is placed BEFORE print(x)?", code: 'fruits = ["apple", "banana", "cherry"]\nfor x in fruits:\n    if x == "banana":\n        break\n    print(x)', options: ["apple only", "apple, banana", "apple, cherry", "banana only"], answer: 0, exp: "It prints 'apple', then sees 'banana' and breaks BEFORE calling print(x)." },
+      { id: "q40", lesson: 5, tag: "Code Trace", q: "What does this while loop with continue print?", code: "i = 0\nwhile i < 6:\n    i += 1\n    if i == 3:\n        continue\n    print(i)", options: ["1, 2, 4, 5, 6", "1, 2", "1, 2, 3, 4, 5, 6", "0, 1, 2, 4, 5"], answer: 0, exp: "continue skips only the current iteration (i == 3) and continues printing 4, 5, 6." },
+      { id: "q41", lesson: 5, tag: "Exam Trap", q: "When does a loop's else: block get SKIPPED?", options: ["When the loop exits early via break", "When the loop finishes normally", "When continue runs", "Whenever range() is used"], answer: 0, exp: "A loop's else clause runs only if the loop finishes naturally without hitting break." },
+      { id: "q42", lesson: 5, tag: "Exam Trap", q: "What happens if you forget i += 1 inside a while i < 6: loop?", options: ["Infinite loop", "Loop stops after 1 run", "SyntaxError", "i auto-increments by 1"], answer: 0, exp: "Without updating the loop variable, the condition stays True forever." },
+      { id: "q43", lesson: 5, tag: "Syntax", q: "Which keyword goes inside an empty for loop to prevent an error?", options: ["pass", "skip", "null", "empty"], answer: 0, exp: "Python loops cannot be empty; pass acts as a no-op placeholder." },
+      { id: "q44", lesson: 5, tag: "Code Trace", q: "How many lines are printed by a nested loop over 3 adjectives and 3 fruits?", options: ["9", "6", "3", "12"], answer: 0, exp: "The inner loop completes all 3 fruits for each of the 3 adjectives: 3 × 3 = 9." },
+      { id: "q45", lesson: 5, tag: "Exam Trap", q: "Which of the following is NOT iterable in a for loop according to Lesson 5?", options: ["int (e.g., for x in 5:)", "str (e.g., \"banana\")", "list", "tuple"], answer: 0, exp: "Strings, lists, tuples, dicts, and sets are iterable sequences; a plain int is not." },
+
+      // Lesson 6
+      { id: "q46", lesson: 6, tag: "Syntax", q: "Which keyword defines a function in Python?", options: ["def", "function", "func", "define"], answer: 0, exp: "Python functions are declared using def functionName(params):." },
+      { id: "q47", lesson: 6, tag: "Concept", q: "When must a function definition appear relative to its call in Python?", options: ["Before the function call", "Anywhere in the file", "Always at the bottom of the file", "Inside an if block"], answer: 0, exp: "Python executes top-to-bottom, so def must run before calling the function." },
+      { id: "q48", lesson: 6, tag: "Syntax", q: "What keyword sends value(s) back from a function to the caller?", options: ["return", "send", "output", "yield_back"], answer: 0, exp: "return exits the function and passes back the value(s) to the caller." },
+      { id: "q49", lesson: 6, tag: "Code Trace", q: "Given def Car(name, model=\"Q7\"):, what does Car(\"Audi\") print?", code: 'def Car(name, model="Q7"):\n    print(name)\n    print(model)\nCar("Audi")', options: ["Audi then Q7", "TypeError: missing 1 argument", "Audi then None", "Q7 then Audi"], answer: 0, exp: "Since no second argument was passed, model falls back to its default value 'Q7'." },
+      { id: "q50", lesson: 6, tag: "Code Trace", q: "Given def addNumbers(x, y): return x + y, calling addNumbers(12, 9) gives:", options: ["21", "'129'", "None", "12, 9"], answer: 0, exp: "12 + 9 = 21 is returned directly to the caller." },
+      { id: "q51", lesson: 6, tag: "Concept", q: "What does myAnimals(a1, a2, a3) return?", code: "def myAnimals(a1, a2, a3):\n    return {'Kitten': a1, 'Puppy': a2, 'Pup': a3}", options: ["A dictionary (dict)", "A list (list)", "A tuple (tuple)", "Three separate strings"], answer: 0, exp: "Curly braces with key: value pairs construct and return a dict." },
+      { id: "q52", lesson: 6, tag: "Code Trace", q: "What does Calendar(2023, 2) print if def Calendar(year, month, date=\"\"): prints all three?", options: ["2023 2  (uses empty string default for date)", "TypeError", "2023 2 None", "2023 2 0"], answer: 0, exp: "date defaults to \"\" (empty string), making it an optional argument." },
+      { id: "q53", lesson: 6, tag: "Code Trace", q: "In SwapTwoNumbers(a, b), calling it with 17, 24 returns:", code: "def SwapTwoNumbers(a, b):\n    a = a + b\n    b = a - b\n    a = a - b\n    return a, b", options: ["24, 17", "17, 24", "41, 17", "24, 41"], answer: 0, exp: "a=41, b=41-24=17, a=41-17=24. Returning comma-separated values yields (24, 17)." },
+      { id: "q54", lesson: 6, tag: "Concept", q: "When do statements inside a Python function body execute?", options: ["Only when the function is called", "Immediately when defined with def", "Twice per script", "Before imports run"], answer: 0, exp: "Defining a function stores it in memory; its body runs only when called." },
+
+      // Lesson 7
+      { id: "q55", lesson: 7, tag: "Concept", q: "What does page.status_code == 200 mean in requests.get(url)?", options: ["Success — the web page loaded properly", "Page not found", "Blocked by robots.txt", "Redirected"], answer: 0, exp: "HTTP status code 200 means OK / success." },
+      { id: "q56", lesson: 7, tag: "Concept", q: "What is the difference between soup.find() and soup.find_all()?", options: ["find() returns the first match; find_all() returns a list of all matches", "find() searches HTML tables only", "find_all() returns a dictionary", "No difference"], answer: 0, exp: "find() gives the first matching tag; find_all() returns a list of every match." },
+      { id: "q57", lesson: 7, tag: "Exam Trap", q: "Why must you write class_=\"author\" with an underscore in BeautifulSoup?", options: ["class is a reserved keyword in Python", "HTML requires underscores", "It speeds up CSS matching", "It makes results case-insensitive"], answer: 0, exp: "class is a Python keyword, so BeautifulSoup uses class_ as the parameter name." },
+      { id: "q58", lesson: 7, tag: "Concept", q: "When scraping an HTML table (rows = table.find_all(\"tr\")), why do we loop over rows[1:]?", options: ["To skip the header row (<th> cells have no <td>)", "To skip blank footer rows", "Python indexing starts at 1", "To sort alphabetically"], answer: 0, exp: "The first row usually holds <th> header cells and no <td> data cells." },
+      { id: "q59", lesson: 7, tag: "Syntax", q: "Which pandas export command removes the extra 0, 1, 2... row index column in CSV output?", options: ["song_df.to_csv(\"itunes_songs.csv\", index=False)", "song_df.save(\"itunes_songs.csv\")", "song_df.to_csv(\"itunes_songs.csv\", header=False)", "song_df.export(no_index=True)"], answer: 0, exp: "index=False omits the DataFrame's 0, 1, 2... row index from the CSV file." },
+      { id: "q60", lesson: 7, tag: "Concept", q: "Which polite scraping practice adds a pause between multi-page requests and respects Philippine privacy law?", options: ["time.sleep(1) and following RA 10173 (Data Privacy Act)", "time.pause(10) and ignoring robots.txt", "Multi-threading 100 requests/sec", "Copying private profiles"], answer: 0, exp: "Be polite: throttle with time.sleep(1), check robots.txt, and never collect personal info (RA 10173)." },
+      { id: "q61", lesson: 7, tag: "Exam Trap", q: "Which error occurs if BeautifulSoup is NOT installed?", options: ["ModuleNotFoundError: No module named 'bs4'", "AttributeError: 'NoneType'", "IndentationError", "NameError: name 'soup' is not defined"], answer: 0, exp: "Fix ModuleNotFoundError for bs4 by running pip install beautifulsoup4." },
+      { id: "q62", lesson: 7, tag: "Exam Trap", q: "What does AttributeError: 'NoneType' object has no attribute 'text' usually mean when scraping?", options: ["find() found nothing — check tag & class_ spelling", "Internet is disconnected", "pandas isn't imported", "Wrong file path"], answer: 0, exp: "If find() matches nothing, it returns None; accessing .text on None raises AttributeError." },
+      { id: "q63", lesson: 7, tag: "Syntax", q: "How do you extract the URL from a link tag inside a table row row?", options: ["row.find(\"a\")[\"href\"]", "row.find(\"a\").text", "row.get(\"url\")", "row.link()"], answer: 0, exp: "Access the href attribute on the anchor tag returned by row.find(\"a\")[\"href\"]." },
+
+      // Lesson 8
+      { id: "q64", lesson: 8, tag: "Concept", q: "What is the correct execution order when Python runs a .py file?", options: ["Source (.py) → Compiler → Bytecode (.pyc) → PVM → Output", "Source → PVM → Compiler → .exe", "Bytecode → Source → Compiler → RAM", "Compiler → Source → JVM → Output"], answer: 0, exp: "Compiler (translator) turns .py into .pyc bytecode (script), then the PVM (actor) executes it." },
+      { id: "q65", lesson: 8, tag: "Concept", q: "What executes Python bytecode (.pyc) step-by-step?", options: ["PVM (Python Virtual Machine)", "JVM", "GCC", "Browser engine"], answer: 0, exp: "The PVM executes Python bytecode line by line." },
+      { id: "q66", lesson: 8, tag: "Concept", q: "Which Python implementation runs on the JVM (Java Virtual Machine) and uses Java libraries?", options: ["Jython", "CPython", "IronPython", "PyPy"], answer: 0, exp: "Jython runs on JVM; CPython is C; IronPython is .NET; PyPy uses a JIT compiler." },
+      { id: "q67", lesson: 8, tag: "Exam Trap", q: "Which open() mode ERASES old file content before writing (or creates the file if missing)?", options: ["\"w\"", "\"a\"", "\"r+\"", "\"x\""], answer: 0, exp: "\"w\" overwrites existing content completely. Use \"a\" to preserve old content." },
+      { id: "q68", lesson: 8, tag: "Concept", q: "Which open() mode keeps old content and adds new text at the end of the file?", options: ["\"a\"", "\"w\"", "\"r\"", "\"x\""], answer: 0, exp: "\"a\" stands for append — it keeps existing text and writes at the end." },
+      { id: "q69", lesson: 8, tag: "Concept", q: "Which method reads a file and returns a LIST of lines (keeping \\n)?", options: ["f.readlines()", "f.read()", "f.readline()", "f.list()"], answer: 0, exp: "read() = one string; readline() = one line; readlines() = list of lines keeping \\n." },
+      { id: "q70", lesson: 8, tag: "Concept", q: "What does line.strip() remove when looping through lines from a file?", options: ["Hidden \\n newline characters and surrounding spaces", "Only commas", "Only numbers", "Blank files"], answer: 0, exp: "strip() removes leading/trailing spaces and hidden newline (\\n) characters." },
+      { id: "q71", lesson: 8, tag: "Concept", q: "Why is with open(\"notes.txt\", \"r\") as f: recommended over manual f = open(...)?", options: ["It automatically closes the file when leaving the block, even on error", "It encrypts the file", "It turns binary into text", "It skips FileNotFoundError"], answer: 0, exp: "with acts like a library book that returns itself — auto-closing the file even if an error occurs." },
+      { id: "q72", lesson: 8, tag: "Exam Trap", q: "Why pass newline=\"\" when writing CSV files with Python's csv module?", options: ["It prevents extra blank rows on Windows", "It deletes all commas", "It skips header rows", "It disables UTF-8"], answer: 0, exp: "Python's csv writer handles line endings itself; newline=\"\" avoids double blank lines on Windows." }
+    ];
+
+    // Full Study Notes HTML blocks (complete, non-truncated)
+    const NOTES_DATA = [
+      {
+        id: "l1",
+        chip: "L1",
+        lessonId: 1,
+        title: "Lesson 1: Introduction to Python",
+        html: `
+          <div class="hook-box">🧠 Memory Hook: "G-1991, Readability, Indentation, Interpreter" — Guido van Rossum (1991), reads like English, whitespace defines blocks, runs line-by-line immediately.</div>
+          <ul>
+            <li><strong>Origin &amp; Uses:</strong> Created by <strong>Guido van Rossum</strong>, released in <strong>1991</strong>. Used for web development (server-side), software development, mathematics, and system scripting.</li>
+            <li><strong>What Python Can Do:</strong> Build server-side web apps and software workflows; connect to databases; read and modify files; handle big data and complex mathematics; rapid prototyping or production-ready software.</li>
+            <li><strong>Why Python?</strong> Cross-platform (Windows, Mac, Linux, Raspberry Pi, etc.); simple English-like syntax needing fewer lines of code; runs on an interpreter system (executes immediately → quick prototyping); multi-paradigm (procedural, object-oriented, or functional).</li>
+            <li><strong>Syntax vs. Other Languages:</strong> Designed for readability (English + math influence). Uses <strong>new lines</strong> to end a command (instead of <code>;</code> or parentheses). Uses <strong>indentation (whitespace)</strong> to define scope for loops, functions, and classes (instead of <code>{}</code>).</li>
+            <li><strong>How to Run Python Code:</strong> Directly in Command Line (<code>&gt;&gt;&gt; print("Hello, World!")</code>) OR save a <code>.py</code> file and run <code>C:\\Users\\Your Name&gt;python myfile.py</code>.</li>
+            <li><strong>Indentation Rules:</strong> Spaces at line start indicate a block of code (required, not just for looks!). Skipping indentation triggers <code>Syntax Error: IndentationError: expected an indented block</code>. Minimum <strong>1 space</strong>; most common is <strong>4 spaces</strong>.</li>
+            <li><strong>Variables &amp; Comments Basics:</strong> Containers created the moment you assign a value (no declaration command); can change type after being set. Single (<code>'John'</code>) and double (<code>"John"</code>) quotes are identical. Case-sensitive (<code>a = 4</code> and <code>A = "Sally"</code> are distinct; <code>A</code> does not overwrite <code>a</code>). Casting: <code>str(3)</code> → <code>'3'</code>, <code>int(3)</code> → <code>3</code>, <code>float(3)</code> → <code>3.0</code>. Type: <code>type(5)</code> → <code>&lt;class 'int'&gt;</code>, <code>type("John")</code> → <code>&lt;class 'str'&gt;</code>. Comments (<code>#</code>): explain code, improve readability, or prevent execution while testing (<code>#print("Hello, World!")</code>). Multiline comments: NO official syntax; use <code>#</code> per line OR an unassigned triple-quoted string (<code>""" ... """</code>), which Python reads and ignores if unassigned.</li>
+          </ul>
+          <h3>Core Data Types Table</h3>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Name</th><th>Type</th><th>Description &amp; Examples</th></tr></thead>
+            <tbody>
+              <tr><td>Integer</td><td><code>int</code></td><td>Whole numbers without fractions: <code>22</code>, <code>10</code>, <code>0</code>, <code>-300</code></td></tr>
+              <tr><td>Boolean</td><td><code>bool</code></td><td>Logical value: <code>True</code> or <code>False</code></td></tr>
+              <tr><td>Floating-point</td><td><code>float</code></td><td>Decimal component: <code>3.14</code>, <code>2.73</code>, <code>10.0</code></td></tr>
+              <tr><td>String</td><td><code>str</code></td><td>Sequence of characters: <code>"hello world"</code>, <code>"hey88340"</code>, <code>'2018'</code></td></tr>
+              <tr><td>List</td><td><code>list</code></td><td>Comma-separated in brackets: <code>[10, '2018', "hi"]</code></td></tr>
+              <tr><td>Dictionary</td><td><code>dict</code></td><td>Key-value pairs in braces: <code>{"key1": "value1", "key2": "value2"}</code></td></tr>
+              <tr><td>Tuple</td><td><code>tuple</code></td><td>Comma-separated in parentheses: <code>(10, 20.0, "world", 5)</code></td></tr>
+            </tbody>
+          </table></div>
+        `
+      },
+      {
+        id: "l2",
+        chip: "L2",
+        lessonId: 2,
+        title: "Lesson 2: Data Types, Variables, Literals & Conversions",
+        html: `
+          <div class="hook-box">🧠 Memory Hook: "Everything is an object; PVM cleans up old values; bin/oct/hex all give strings with 2-char prefixes (0b, 0o, 0x)."</div>
+          <h3>Built-in Data Types &amp; Mutability</h3>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Category</th><th>Type</th><th>Key Facts &amp; Examples</th></tr></thead>
+            <tbody>
+              <tr><td>Numeric</td><td><code>int</code></td><td>Whole numbers (<code>125</code>, <code>-17</code>), no size limit, <strong>immutable</strong></td></tr>
+              <tr><td>Numeric</td><td><code>float</code></td><td>Decimals (<code>13.25</code>, <code>-17.0</code>), scientific (<code>0.1259E2 = 12.59</code>, <code>1.25e2 = 125.0</code>), <strong>immutable</strong></td></tr>
+              <tr><td>Numeric</td><td><code>bool</code></td><td>Capitalized <code>True</code> (1) or <code>False</code> (0); logic/conditions</td></tr>
+              <tr><td>Numeric</td><td><code>complex</code></td><td><code>a + bj</code> (<code>2 + 3j</code>, <code>complex(3.5, 5.9)</code>); <code>j</code> = √-1; supports <code>+ - * /</code> (<code>(2+3j)+(1+1j) = (3+4j)</code>)</td></tr>
+              <tr><td>Sequence</td><td><code>list</code></td><td><strong>Mutable</strong> collection: <code>[2, 3, 4]</code></td></tr>
+              <tr><td>Sequence</td><td><code>tuple</code></td><td><strong>Immutable</strong> collection: <code>(4, 6, 8)</code></td></tr>
+              <tr><td>Sequence</td><td><code>string</code></td><td>Text: <code>'hello'</code>, <code>"python"</code> (triple quotes for multiline)</td></tr>
+              <tr><td>Sequence</td><td><code>bytes</code></td><td>Fixed byte values (0–255)</td></tr>
+              <tr><td>Sequence</td><td><code>bytearray</code></td><td><strong>Mutable</strong> byte collection</td></tr>
+              <tr><td>Mapping</td><td><code>dict</code></td><td>Key-value pairs: <code>{"name": "John", "rollno": 23, "dept": "cs"}</code></td></tr>
+            </tbody>
+          </table></div>
+          <ul>
+            <li><strong>Memory &amp; Mutability:</strong> No fixed memory size; check with <code>x.__sizeof__()</code>. Numeric values are immutable: <code>a = 125</code> then <code>a = 200</code> points <code>a</code> to <code>200</code>, and old <code>125</code> is garbage collected by the Python Virtual Machine (PVM).</li>
+            <li><strong>Dynamic Typing:</strong> Unlike C++/Java, variables have no fixed type — must be initialized when declared, and type changes with assigned value (<code>x = 25</code> → <code>13.75</code> → <code>'A'</code>). Everything is an object (<code>type(x)</code>).</li>
+            <li><strong>Literals:</strong> Underscores allowed for readability in <code>int</code> (<code>12_520</code>) and <code>complex</code> (<code>5_1 + 4_3j</code>), NOT allowed before/after a decimal point in floats! Boolean literals must be capitalized (<code>True</code>, <code>False</code>).</li>
+            <li><strong>4 Rules for Identifiers:</strong> (1) Letters, digits, underscores (<code>_</code>) only — no <code>$ &amp; @ # -</code> (invalid: <code>user-name</code>, <code>price$</code>, <code>@rate</code>). (2) Must start with letter or <code>_</code>, NEVER a digit (valid: <code>_id</code>; invalid: <code>1stPlace</code>, <code>2score</code>). (3) No Python keywords. (4) Case-sensitive (<code>A = 10</code> and <code>a = 5</code> are distinct).</li>
+          </ul>
+          <h3>Number Systems &amp; Base Conversions</h3>
+          <div class="table-wrap"><table>
+            <thead><tr><th>System</th><th>Digits</th><th>Base</th><th>Prefix</th><th>Example (= 10)</th><th>Function Example</th></tr></thead>
+            <tbody>
+              <tr><td>Decimal</td><td>0–9</td><td>10</td><td>(none)</td><td><code>10</code></td><td><code>int('0b1111', 2)</code> → <code>15</code></td></tr>
+              <tr><td>Binary</td><td>0–1</td><td>2</td><td><code>0b</code></td><td><code>0b1010</code></td><td><code>bin(10)</code> → <code>'0b1010'</code>; <code>bin(16)</code> → <code>'0b10000'</code></td></tr>
+              <tr><td>Octal</td><td>0–7</td><td>8</td><td><code>0o</code></td><td><code>0o12</code></td><td><code>oct(16)</code> → <code>'0o20'</code></td></tr>
+              <tr><td>Hexadecimal</td><td>0–9, A–F</td><td>16</td><td><code>0x</code></td><td><code>0xA</code></td><td><code>hex(235)</code> → <code>'0xeb'</code></td></tr>
+            </tbody>
+          </table></div>
+          <ul>
+            <li><strong>Exam Traps:</strong> Remove prefix with <code>[2:]</code> (<code>bin(16)[2:]</code> → <code>'10000'</code>). Invalid binary float: <code>f = 0b125</code> errors. Binary in complex: <code>0b101 + 6j</code> valid (real part ONLY). Binary input: <code>int(input("Enter price: "), 2)</code> → <code>5</code>.</li>
+            <li><strong>Conversions:</strong> Implicit: <code>10 + 3.5</code> → <code>10</code> becomes <code>float</code>. Explicit: <code>int(16.59)</code> → <code>16</code>, <code>int('123')</code> → <code>123</code>, <code>float(125)</code> → <code>125.0</code>, <code>float(True)</code> → <code>1.0</code>, <code>complex(15)</code> → <code>15+0j</code>, <code>bool(10)</code> → <code>True</code>, <code>bool('hi')</code> → <code>True</code>, <code>bool(0+0j)</code> → <code>False</code>.</li>
+          </ul>
+        `
+      },
+      {
+        id: "l3",
+        chip: "L3",
+        lessonId: 3,
+        title: "Lesson 3: Expressions, Precedence, User Input & Scope",
+        html: `
+          <div class="hook-box">🧠 Memory Hook: "PEMDAS-L, / is ALWAYS float in Python 3, input() is ALWAYS string, Local shadows Global unless you write global."</div>
+          <ul>
+            <li><strong>Constants:</strong> Fixed values that never change — numeric (<code>123</code>, <code>98.6</code>) or string (<code>'Hello world'</code>).</li>
+            <li><strong>All 33 Reserved Words (Keywords):</strong> <code>False</code>, <code>None</code>, <code>True</code>, <code>and</code>, <code>as</code>, <code>assert</code>, <code>break</code>, <code>class</code>, <code>continue</code>, <code>def</code>, <code>del</code>, <code>elif</code>, <code>else</code>, <code>except</code>, <code>finally</code>, <code>for</code>, <code>from</code>, <code>global</code>, <code>if</code>, <code>import</code>, <code>in</code>, <code>is</code>, <code>lambda</code>, <code>nonlocal</code>, <code>not</code>, <code>or</code>, <code>pass</code>, <code>raise</code>, <code>return</code>, <code>try</code>, <code>while</code>, <code>with</code>, <code>yield</code>.</li>
+            <li><strong>Mnemonic Variable Names:</strong> Memory aid (<code>hours</code>, <code>rate</code>, <code>pay</code> vs <code>x1q3z9ocd</code>). Good: <code>spam</code>, <code>eggs</code>, <code>spam23</code>, <code>_speed</code>. Bad: <code>23spam</code>, <code>#sign</code>, <code>var.12</code>. Different: <code>spam</code>, <code>Spam</code>, <code>SPAM</code>.</li>
+            <li><strong>Assignment (<code>=</code>):</strong> Evaluates RHS first, assigns to LHS. <code>x = 0.6; x = 3.9 * x * (1 - x)</code> → <code>3.9 * 0.6 * 0.4</code> → <strong><code>0.936</code></strong>.</li>
+          </ul>
+          <h3>Numeric Operators &amp; Precedence (Highest → Lowest)</h3>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Priority</th><th>Operator(s)</th><th>Meaning</th><th>Example</th></tr></thead>
+            <tbody>
+              <tr><td>1st</td><td><code>()</code></td><td>Parentheses</td><td>Always evaluated first</td></tr>
+              <tr><td>2nd</td><td><code>**</code></td><td>Power / Exponentiation</td><td><code>4 ** 3</code> → <code>64</code></td></tr>
+              <tr><td>3rd</td><td><code>*</code>, <code>/</code>, <code>%</code></td><td>Multiply, Divide, Modulo</td><td><code>440*12=5280</code>; <code>5280/1000=5.28</code>; <code>23%5=3</code></td></tr>
+              <tr><td>4th</td><td><code>+</code>, <code>-</code></td><td>Addition, Subtraction</td><td><code>xx = 2; xx = xx + 2</code> → <code>4</code></td></tr>
+              <tr><td>Tie-breaker</td><td>—</td><td>Left to Right</td><td>Use <code>()</code> for clarity</td></tr>
+            </tbody>
+          </table></div>
+          <ul>
+            <li><strong>Trace:</strong> <code>1 + 2 ** 3 / 4 * 5</code> → <code>1 + 8 / 4 * 5</code> → <code>1 + 2.0 * 5</code> → <code>1 + 10.0</code> → <strong><code>11.0</code></strong>.</li>
+            <li><strong>Type Errors:</strong> <code>'123' + 1</code> → <code>TypeError</code>; <code>int('hello bob')</code> → <code>ValueError</code>; <code>int('123') + 1</code> → <code>124</code>. Python 3 <code>/</code> always gives float (<code>10/2=5.0</code>, <code>9/2=4.5</code>, <code>99/100=0.99</code>). <code>float(99)+100=199.0</code>. <code>input()</code> always returns string (<code>usf = int(inp) + 1</code>).</li>
+            <li><strong>Scope:</strong> Outside function = global. Assigning same name inside creates a local variable (global unchanged). Add <code>global x</code> inside function to create or modify the global variable.</li>
+            <li><strong>Gross Pay Exercise:</strong> <code>Hours: 35</code>, <code>Rate: 2.75</code> → <code>Pay: 96.25</code>.</li>
+          </ul>
+        `
+      },
+      {
+        id: "l4",
+        chip: "L4",
+        lessonId: 4,
+        title: "Lesson 4: Conditional Statements",
+        html: `
+          <div class="hook-box">🧠 Memory Hook: "and = multiply (check INSIDE range), or = add (check OUTSIDE range). complex hates &lt; &gt;. UPPERCASE beats lowercase!"</div>
+          <ul>
+            <li><strong><code>if</code> / <code>elif</code> / <code>else</code>:</strong> Ends with colon <code>:</code> and uses indentation. <code>elif</code> replaces nested <code>else: if</code> (like <code>switch-case</code>).</li>
+            <li><strong>Relational Operators:</strong> <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>==</code>, <code>!=</code> (return <code>True</code>/<code>False</code>).</li>
+            <li><strong>Logical Operators &amp; Short-Circuiting:</strong>
+              <code>and</code> (multiply: True only if ALL True; inside range like <code>marks &gt;= 0 and marks &lt;= 100</code>; short-circuits on first <code>False</code>).
+              <code>or</code> (add: False only if ALL False; outside range or multi-match like <code>gender == 'm' or gender == 'M'</code>; short-circuits on first <code>True</code>).
+              <code>not</code> flips boolean.
+              Non-boolean truthiness: <code>0</code> = <code>False</code>; any non-zero (<code>5, 6, -5, 7</code>) = <code>True</code>.</li>
+            <li><strong>Compatibility Trap:</strong> <code>int</code>, <code>float</code>, <code>bool</code> (<code>False=0 &lt; True=1</code>), and <code>str</code> support all 6 relational operators. <strong><code>complex</code> supports ONLY <code>==</code> and <code>!=</code></strong> (<code>&lt; &lt;= &gt; &gt;=</code> raise error!).</li>
+            <li><strong>String Comparison Traps:</strong> <code>"America" &lt; "Brazil"</code> → <code>True</code>; <code>"Brazil" &lt; "Bracket"</code> → <code>False</code>; <strong><code>"brazil" &lt; "Brazil"</code> → <code>False</code></strong> (uppercase has LOWER value than lowercase!).</li>
+            <li><strong>9 Must-Know Examples:</strong> (1) Positive difference, (2) Odd/even (<code>n % 2 == 0</code>), (3) Valid marks <code>0–100</code>, (4) Gender <code>'m'/'M'</code> (no cast needed), (5) Work eligibility <code>18–60</code>, (6) Vowel vs consonant, (7) Elder of 3 (<code>float</code>), (8) Day name <code>1–7</code> (<code>1</code>=Sunday … <code>7</code>=Saturday), (9) Leap Year:</li>
+          </ul>
+          <pre class="code-block">if year % 100 == 0:
+    if year % 400 == 0:
+        print("leap year")
+    else:
+        print("not a leap year")
+elif year % 4 == 0:
+    print("leap year")
+else:
+    print("not a leap year")</pre>
+        `
+      },
+      {
+        id: "l5",
+        chip: "L5",
+        lessonId: 5,
+        title: "Lesson 5: Loops (while and for)",
+        html: `
+          <div class="hook-box">🧠 Memory Hook: "range() NEVER includes the stop number; break cancels loop's else; continue skips 1 turn; pass prevents empty-loop error."</div>
+          <ul>
+            <li><strong><code>while</code> Loop:</strong> Runs while condition is <code>True</code>. Needs indexing variable (<code>i = 1</code>) and MUST update (<code>i += 1</code>) or infinite loop! <code>else</code> runs once when condition becomes <code>False</code>.</li>
+            <li><strong><code>for</code> Loop:</strong> Iterates over <code>list</code>, <code>tuple</code>, <code>dict</code>, <code>set</code>, or <code>string</code> (<code>for x in "banana":</code>). Nested loops: inner finishes completely per outer turn (3×3 = 9 lines). Empty loop needs <code>pass</code>.</li>
+          </ul>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Control / Function</th><th>Behavior</th><th>Output</th></tr></thead>
+            <tbody>
+              <tr><td><code>break</code> after print</td><td>Exits after printing match</td><td><code>apple</code>, <code>banana</code></td></tr>
+              <tr><td><code>break</code> before print</td><td>Exits before printing match</td><td><code>apple</code> only</td></tr>
+              <tr><td><code>continue</code></td><td>Skips 1 turn (<code>i==3</code>)</td><td><code>1, 2, 4, 5, 6</code></td></tr>
+              <tr><td><code>range(6)</code></td><td>0 to 5 (6 excluded)</td><td><code>0, 1, 2, 3, 4, 5</code></td></tr>
+              <tr><td><code>range(2, 6)</code></td><td>2 to 5 (6 excluded)</td><td><code>2, 3, 4, 5</code></td></tr>
+              <tr><td><code>range(2, 30, 3)</code></td><td>Step 3, 30 excluded</td><td><code>2, 5, 8, 11, 14, 17, 20, 23, 26, 29</code></td></tr>
+              <tr><td><code>else</code> (no break)</td><td>Runs after loop ends</td><td><code>0..5</code> then <code>Finally finished!</code></td></tr>
+              <tr><td><code>else</code> (with break)</td><td><strong>SKIPPED</strong> if broken</td><td><code>0, 1, 2</code> (no message)</td></tr>
+            </tbody>
+          </table></div>
+        `
+      },
+      {
+        id: "l6",
+        chip: "L6",
+        lessonId: 6,
+        title: "Lesson 6: Functions",
+        html: `
+          <div class="hook-box">🧠 Memory Hook: "Define with def BEFORE calling; runs ONLY when called; default param = fallback value; return comma-separated = multiple values."</div>
+          <ul>
+            <li>Reuse code with <code>def functionName(params):</code> → indented body → <code>functionName(args)</code>.</li>
+            <li>Executes <strong>only when called</strong>. Definition <strong>must come before</strong> the call. Use <code>return</code> to send values back.</li>
+          </ul>
+          <div class="table-wrap"><table>
+            <thead><tr><th>#</th><th>Pattern</th><th>Signature / Example</th><th>Output</th></tr></thead>
+            <tbody>
+              <tr><td>1</td><td>Print text</td><td><code>def pythonista_function():</code></td><td><code>Welcome to the Python world</code></td></tr>
+              <tr><td>2</td><td>Params + return</td><td><code>addNumbers(12, 9)</code></td><td><code>21</code></td></tr>
+              <tr><td>3</td><td>Return list</td><td><code>myFruits(f1, f2, f3, f4)</code></td><td><code>['Apple', 'Banana', 'Grapes', 'Orange']</code></td></tr>
+              <tr><td>4</td><td>Return dict</td><td><code>myAnimals(a1, a2, a3)</code></td><td><code>{'Kitten': 'Cat', 'Puppy': 'Dog', 'Pup': 'Rat'}</code></td></tr>
+              <tr><td>5</td><td>Pass list</td><td><code>myChocolates(cList)</code></td><td><code>Dairy Milk / Snickers / Kitkat</code></td></tr>
+              <tr><td>6</td><td>Pass dict</td><td><code>myVehicles(vDict)</code></td><td><code>{'Tesla': 'Car', 'Royal Enfield': 'Bike'}</code></td></tr>
+              <tr><td>7</td><td>Default arg</td><td><code>Car("Audi")</code> (<code>model="Q7"</code>)</td><td><code>Audi / Q7</code></td></tr>
+              <tr><td>8</td><td>Optional arg</td><td><code>Calendar(2023, 2)</code> (<code>date=""</code>)</td><td><code>2023 2 </code> / <code>2023 2 14</code></td></tr>
+              <tr><td>9</td><td>Multi-return swap</td><td><code>SwapTwoNumbers(17, 24)</code></td><td><code>24 17</code></td></tr>
+            </tbody>
+          </table></div>
+        `
+      },
+      {
+        id: "l7",
+        chip: "L7",
+        lessonId: 7,
+        title: "Lesson 7: Web Scraping 101",
+        html: `
+          <div class="hook-box">🧠 Memory Hook: "requests GETS (200 = OK), BeautifulSoup FINDS (class_ has underscore!), pandas makes TABLES (to_csv(..., index=False))."</div>
+          <ul>
+            <li><strong>HTML Tags:</strong> <code>&lt;div&gt;</code> (box), <code>&lt;span&gt;</code> (inline text), <code>&lt;small&gt;</code> (small text), <code>class="..."</code>. Tables: <code>&lt;table&gt;</code>, <code>&lt;tr&gt;</code> (row), <code>&lt;th&gt;</code> (header, skip with <code>rows[1:]</code>), <code>&lt;td&gt;</code> (data cell). Inspect on <code>quotes.toscrape.com</code>.</li>
+            <li><strong>4 Polite Scraping Rules:</strong> (1) Practice on safe sites (<code>quotes.toscrape.com</code>), (2) Read <code>robots.txt</code> &amp; ToS, (3) Don't spam (<code>time.sleep(1)</code>), (4) No personal info (<strong>RA 10173</strong> Data Privacy Act).</li>
+            <li><strong>Setup &amp; Helpers:</strong> <code>pip install requests beautifulsoup4 pandas</code>. <code>requests.get(url)</code> (<code>status_code == 200</code> OK). <code>BeautifulSoup(page.content, "html.parser")</code>. <code>find()</code> = first match; <code>find_all()</code> = list of all matches. <code>class_</code> needs underscore because <code>class</code> is reserved! Helpers: <code>.text</code>, <code>.strip()</code>, <code>len(quotes)</code>, <code>row.find("a")["href"]</code>.</li>
+            <li><strong>pandas Workflow:</strong> <code>song_df = pd.DataFrame(data, columns=cols)</code>, <code>song_df.to_csv("itunes_songs.csv", index=False)</code>, <code>song_df.head(3)</code>, <code>pd.merge(song_df, album_df, on="Artist")</code>. Multi-page (<code>kworb.net/spotify</code>): add <code>Country</code> column and pause with <code>time.sleep(1)</code>.</li>
+          </ul>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Error</th><th>Meaning</th><th>Fix</th></tr></thead>
+            <tbody>
+              <tr><td><code>ModuleNotFoundError: No module named 'bs4'</code></td><td>Library missing</td><td><code>pip install beautifulsoup4</code></td></tr>
+              <tr><td><code>AttributeError: 'NoneType' ... 'text'</code></td><td><code>find()</code> found nothing</td><td>Check tag &amp; <code>class_</code> spelling</td></tr>
+              <tr><td><code>IndentationError</code></td><td>Spacing off</td><td>Indent 4 spaces</td></tr>
+              <tr><td><code>NameError: name 'soup' is not defined</code></td><td>Used before creation</td><td>Check spelling &amp; line order</td></tr>
+            </tbody>
+          </table></div>
+        `
+      },
+      {
+        id: "l8",
+        chip: "L8",
+        lessonId: 8,
+        title: "Lesson 8: File Handling in Python (ITEC 301)",
+        html: `
+          <div class="hook-box">🧠 Memory Hook: "RAM forgets, Disk remembers. Source → Compiler → Bytecode (.pyc) → PVM. 'w' wipes, 'a' adds, with auto-closes."</div>
+          <ul>
+            <li><strong>Execution Pipeline:</strong> Source (<code>.py</code>) → Compiler (translator) → Bytecode (<code>.pyc</code>; script) → PVM (actor; runs step-by-step) → Output.</li>
+            <li><strong>Implementations:</strong> <strong>CPython</strong> (C, default), <strong>Jython</strong> (JVM/Java), <strong>IronPython</strong> (.NET/C#), <strong>PyPy</strong> (JIT compiler, faster).</li>
+            <li><strong>File Types &amp; Paths:</strong> Text (<code>.txt, .csv, .py, .html</code>) vs Binary (<code>.jpg, .mp3, .exe, .pdf</code> → add <code>b</code> mode like <code>"rb"</code>, <code>"wb"</code>). Relative (<code>"notes.txt"</code>) vs Absolute (<code>"C:/Users/Ana/notes.txt"</code>).</li>
+          </ul>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Mode</th><th>Action</th><th>If Exists</th><th>If Missing</th></tr></thead>
+            <tbody>
+              <tr><td><code>"r"</code></td><td>Read (default)</td><td>Reads it</td><td><code>FileNotFoundError</code></td></tr>
+              <tr><td><code>"w"</code></td><td>Write</td><td><strong>ERASES old content!</strong></td><td>Creates new file</td></tr>
+              <tr><td><code>"a"</code></td><td>Append</td><td>Keeps old, adds to end</td><td>Creates new file</td></tr>
+              <tr><td><code>"x"</code></td><td>Create</td><td>Error</td><td>Creates new file</td></tr>
+              <tr><td><code>"r+"</code></td><td>Read + Write</td><td>Reads &amp; writes</td><td>Error</td></tr>
+              <tr><td><code>"b"</code></td><td>Binary</td><td>Combine (<code>"rb"</code>, <code>"wb"</code>)</td><td>Depends on paired mode</td></tr>
+            </tbody>
+          </table></div>
+          <ul>
+            <li><strong>Closing &amp; Reading:</strong> Prefer <code>with open("notes.txt", "r") as f:</code> (auto-closes even on error). <code>f.read()</code> = ONE string; <code>f.readline()</code> = ONE line; <code>f.readlines()</code> = LIST of lines keeping <code>\\n</code>. Loop with <code>line.strip()</code>. Handle missing files with <code>try / except FileNotFoundError</code>.</li>
+            <li><strong>Writing &amp; CSV:</strong> <code>f.write()</code> takes strings ONLY (<code>str(95)</code>) and needs manual <code>\\n</code>. Built-in <code>csv</code> module: use <code>newline=""</code> on Windows to prevent blank rows! Mini-projects: Logbook (<code>enumerate(f, start=1)</code>) and Expense Tracker (<code>split(",")</code>, <code>total += float(price)</code>; <code>Jeep,13</code> + <code>Lunch,85</code> = <code>98.0</code>).</li>
+          </ul>
+        `
+      },
+      {
+        id: "cheat",
+        chip: "Cheat Sheet & Keys",
+        lessonId: null,
+        title: "Rapid-Fire Cheat Sheet & Slide Quick Quiz Keys",
+        html: `
+          <h3>One-Glance Lesson-by-Lesson Recall</h3>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Lesson</th><th>Must-Memorize Exam Facts</th></tr></thead>
+            <tbody>
+              <tr><td><strong>L1: Intro</strong></td><td>Guido (1991); <code>.py</code>; interpreter; indentation (min 1, std 4); <code>IndentationError</code>; <code>#</code> comments; unassigned triple quotes ignored</td></tr>
+              <tr><td><strong>L2: Data Types</strong></td><td><code>int</code>, <code>float</code>, <code>bool</code>, <code>complex</code> (<code>j</code>=√-1); mutable = <code>list, bytearray, dict</code>; immutable = <code>int, float, tuple</code>; <code>bin/oct/hex</code> + <code>[2:]</code>; <code>int(s, 2)</code></td></tr>
+              <tr><td><strong>L3: Expressions</strong></td><td>33 keywords; <code>()</code> → <code>**</code> → <code>* / %</code> → <code>+ -</code> → L-to-R; <code>1+2**3/4*5 = 11.0</code>; <code>/</code> = float; <code>input()</code> = <code>str</code>; <code>TypeError</code> vs <code>ValueError</code>; <code>global</code></td></tr>
+              <tr><td><strong>L4: Conditionals</strong></td><td><code>and</code> (inside range), <code>or</code> (outside range); <code>0</code>=False, nonzero=True; <code>complex</code> = <code>==/!=</code> only; <code>"brazil" &lt; "Brazil"</code> is <code>False</code>; Leap year</td></tr>
+              <tr><td><strong>L5: Loops</strong></td><td><code>while</code> needs init + <code>i += 1</code>; <code>break</code> skips <code>else</code>; <code>continue</code> skips 1 turn; <code>range()</code> excludes stop; <code>pass</code> for empty loop</td></tr>
+              <tr><td><strong>L6: Functions</strong></td><td><code>def</code> before call; runs only when called; default/optional args; return list/dict/multiple values</td></tr>
+              <tr><td><strong>L7: Scraping</strong></td><td><code>requests.get()</code> (<code>200</code>=OK); <code>BeautifulSoup</code>; <code>find()</code> vs <code>find_all()</code>; <code>class_</code>; <code>rows[1:]</code>; <code>to_csv(..., index=False)</code>; <code>time.sleep(1)</code>; RA 10173</td></tr>
+              <tr><td><strong>L8: Files</strong></td><td><code>.py</code> → Compiler → <code>.pyc</code> → PVM; CPython, Jython, IronPython, PyPy; <code>"r"</code>, <code>"w"</code> (wipes), <code>"a"</code>; <code>with</code> auto-closes; <code>strip()</code>; <code>csv</code> + <code>newline=""</code></td></tr>
+            </tbody>
+          </table></div>
+          <h3>Lesson 7 — Quick Check Key</h3>
+          <ul>
+            <li><strong><code>requests.get()</code>?</strong> Goes to the URL and fetches the web page back to Python.</li>
+            <li><strong>Status code <code>200</code>?</strong> Success (page loaded properly).</li>
+            <li><strong><code>find()</code> vs <code>find_all()</code>?</strong> <code>find()</code> = first match; <code>find_all()</code> = list of all matches.</li>
+            <li><strong>Polite scraping rule?</strong> Safe sites (<code>quotes.toscrape.com</code>), read <code>robots.txt</code>/ToS, don't spam (<code>time.sleep(1)</code>), or no personal info (RA 10173).</li>
+          </ul>
+          <h3>Lesson 8 — Quick Quiz Key</h3>
+          <ol>
+            <li>What runs Python bytecode? → <strong>PVM</strong></li>
+            <li>Which implementation runs on JVM? → <strong>Jython</strong></li>
+            <li>Which mode erases a file before writing? → <strong><code>"w"</code></strong></li>
+            <li>Which method returns a list of lines? → <strong><code>readlines()</code></strong></li>
+            <li>What does <code>strip()</code> remove? → <strong><code>\\n</code> and spaces</strong></li>
+            <li>Why use <code>with</code>? → <strong>Auto-closes the file even on error</strong></li>
+          </ol>
+        `
+      }
+    ];
+
+    // Persistent state
+    const DEFAULT_STATE = {
+      lessons: {},
+      missedIds: [],
+      bestStreak: 0,
+      totalAnswered: 0,
+      totalCorrect: 0,
+      settings: {
+        theme: "dark",
+        soundOn: true,
+        timerOn: false,
+        shuffleOptions: true,
+        autoAdvance: false,
+        mockLength: 20
+      }
+    };
+
+    let state = loadState();
+    let audioCtx = null;
+
+    // Active quiz session state
+    let quizSession = {
+      mode: "lesson", // "lesson" | "mock" | "missed"
+      lessonId: null,
+      title: "",
+      questions: [],
+      index: 0,
+      score: 0,
+      streak: 0,
+      bestRunStreak: 0,
+      answered: false,
+      history: [],
+      currentOptions: [],
+      timerId: null,
+      timerLeft: 20,
+      autoAdvId: null
+    };
+
+    let activeNoteFilter = "all";
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return structuredClone(DEFAULT_STATE);
+        const parsed = JSON.parse(raw);
+        return {
+          ...structuredClone(DEFAULT_STATE),
+          ...parsed,
+          settings: { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) }
+        };
+      } catch (e) {
+        return structuredClone(DEFAULT_STATE);
+      }
+    }
+
+    function saveState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch (e) {
+        // Ignore storage quota errors
+      }
+    }
+
+    function getLessonStat(id) {
+      if (!state.lessons[id]) {
+        state.lessons[id] = { bestPct: 0, attempts: 0, masteredIds: [], reviewed: false };
+      }
+      return state.lessons[id];
+    }
+
+    // Web Audio API gentle SFX (no external audio URLs)
+    function playTone(type) {
+      if (!state.settings.soundOn) return;
+      try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+        const now = audioCtx.currentTime;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        if (type === "correct") {
+          osc.type = "triangle";
+          osc.frequency.setValueAtTime(523.25, now);
+          osc.frequency.exponentialRampToValueAtTime(783.99, now + 0.14);
+          gain.gain.setValueAtTime(0.14, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+          osc.start(now);
+          osc.stop(now + 0.3);
+        } else {
+          osc.type = "sawtooth";
+          osc.frequency.setValueAtTime(210, now);
+          osc.frequency.exponentialRampToValueAtTime(135, now + 0.2);
+          gain.gain.setValueAtTime(0.08, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+          osc.start(now);
+          osc.stop(now + 0.25);
+        }
+      } catch (e) {
+        // Silently ignore audio errors
+      }
+    }
+
+    function applyTheme() {
+      const theme = state.settings.theme || "dark";
+      document.documentElement.setAttribute("data-theme", theme);
+      document.getElementById("btn-theme").textContent = theme === "light" ? "🌙" : "☀️";
+    }
+
+    function toggleTheme() {
+      state.settings.theme = state.settings.theme === "light" ? "dark" : "light";
+      saveState();
+      applyTheme();
+    }
+
+    function toggleSound() {
+      state.settings.soundOn = !state.settings.soundOn;
+      saveState();
+      document.getElementById("btn-sound").textContent = state.settings.soundOn ? "🔊" : "🔇";
+    }
+
+    function updateSetting(key, val) {
+      state.settings[key] = val;
+      saveState();
+    }
+
+    function downloadSelfHTML() {
+      const blob = new Blob([INITIAL_HTML_SNAPSHOT], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "python-final-reviewer.html";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    function showView(name) {
+      clearTimers();
+      document.getElementById("view-home").classList.toggle("hidden", name !== "home");
+      document.getElementById("view-quiz").classList.toggle("hidden", name !== "quiz");
+      document.getElementById("view-results").classList.toggle("hidden", name !== "results");
+      document.getElementById("view-notes").classList.toggle("hidden", name !== "notes");
+      document.getElementById("timer-track").classList.add("hidden");
+
+      document.getElementById("tab-home").classList.toggle("active", name === "home" || name === "quiz" || name === "results");
+      document.getElementById("tab-notes").classList.toggle("active", name === "notes");
+
+      if (name === "home") renderHome();
+      if (name === "notes") renderNotes();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function clearTimers() {
+      if (quizSession.timerId) {
+        clearInterval(quizSession.timerId);
+        quizSession.timerId = null;
+      }
+      if (quizSession.autoAdvId) {
+        clearTimeout(quizSession.autoAdvId);
+        quizSession.autoAdvId = null;
+      }
+    }
+
+    function shuffle(arr) {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    // HOME VIEW
+    function renderHome() {
+      const acc = state.totalAnswered ? Math.round((state.totalCorrect / state.totalAnswered) * 100) : 0;
+      const masteredSet = new Set();
+      LESSONS.forEach((l) => {
+        getLessonStat(l.id).masteredIds.forEach((id) => masteredSet.add(id));
+      });
+      const missedCount = state.missedIds.length;
+
+      document.getElementById("hero-stats").innerHTML = `
+        <span class="stat-pill good">Accuracy: <span class="val">${state.totalAnswered ? acc + "%" : "—"}</span></span>
+        <span class="stat-pill">Mastered: <span class="val">${masteredSet.size} / ${QUESTIONS.length}</span></span>
+        <span class="stat-pill">Best Streak: <span class="val">🔥 ${state.bestStreak}</span></span>
+        <span class="stat-pill miss">Missed: <span class="val">${missedCount}</span></span>
+      `;
+
+      // Mock exam length pills
+      document.querySelectorAll("#mock-length-pills .pill-btn").forEach((btn) => {
+        const len = Number(btn.getAttribute("data-len"));
+        btn.classList.toggle("active", len === state.settings.mockLength);
+        btn.onclick = () => {
+          state.settings.mockLength = len;
+          saveState();
+          document.querySelectorAll("#mock-length-pills .pill-btn").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+        };
+      });
+
+      const retryBtn = document.getElementById("btn-retry-missed");
+      retryBtn.textContent = `Retry Missed (${missedCount})`;
+      retryBtn.disabled = missedCount === 0;
+      document.getElementById("missed-sub").textContent = missedCount === 0
+        ? "Zero missed questions right now — nice work!"
+        : `${missedCount} question${missedCount === 1 ? "" : "s"} waiting for a rematch.`;
+
+      document.getElementById("opt-timer").checked = !!state.settings.timerOn;
+      document.getElementById("opt-shuffle").checked = !!state.settings.shuffleOptions;
+      document.getElementById("opt-autoadvance").checked = !!state.settings.autoAdvance;
+      document.getElementById("btn-sound").textContent = state.settings.soundOn ? "🔊" : "🔇";
+
+      const grid = document.getElementById("lesson-grid");
+      grid.innerHTML = LESSONS.map((l) => {
+        const st = getLessonStat(l.id);
+        const pctLabel = st.attempts > 0 ? `Best: ${st.bestPct}%` : "Not started";
+        return `
+          <article class="lesson-card">
+            <div>
+              <div class="lesson-head">
+                <span class="lesson-badge">${l.code}</span>
+                ${st.reviewed ? '<span class="reviewed-dot">✓ Reviewed</span>' : ''}
+              </div>
+              <h3 class="lesson-title">${escapeHtml(l.title)}</h3>
+              <p class="lesson-hook">${escapeHtml(l.hook)}</p>
+            </div>
+            <div>
+              <div class="progress-wrap">
+                <div class="progress-label">
+                  <span>${pctLabel}</span>
+                  <span>${st.masteredIds.length}/9</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" style="width: ${st.bestPct}%;"></div>
+                </div>
+              </div>
+              <div class="lesson-actions">
+                <button type="button" class="btn btn-primary" onclick="startLessonQuiz(${l.id})">Start Quiz</button>
+                <button type="button" class="btn btn-ghost" onclick="openLessonNotes(${l.id})">Notes</button>
+              </div>
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    function confirmReset() {
+      const ok = window.confirm("Reset all PyQuizzer progress, missed questions, and best scores?");
+      if (!ok) return;
+      const keepTheme = state.settings.theme;
+      state = structuredClone(DEFAULT_STATE);
+      state.settings.theme = keepTheme;
+      saveState();
+      renderHome();
+    }
+
+    // QUIZ LAUNCHERS
+    function startLessonQuiz(lessonId) {
+      const qs = QUESTIONS.filter((q) => q.lesson === lessonId);
+      const lesson = LESSONS.find((l) => l.id === lessonId);
+      beginQuiz({
+        mode: "lesson",
+        lessonId,
+        title: `${lesson.code}: ${lesson.title}`,
+        questions: shuffle(qs)
+      });
+    }
+
+    function startMockExam() {
+      const len = Math.min(state.settings.mockLength || 20, QUESTIONS.length);
+      beginQuiz({
+        mode: "mock",
+        lessonId: null,
+        title: `All Lessons Mock Exam (${len} Qs)`,
+        questions: shuffle(QUESTIONS).slice(0, len)
+      });
+    }
+
+    function startMissedQuiz() {
+      const qs = QUESTIONS.filter((q) => state.missedIds.includes(q.id));
+      if (!qs.length) return;
+      beginQuiz({
+        mode: "missed",
+        lessonId: null,
+        title: `Retry Missed (${qs.length} Qs)`,
+        questions: shuffle(qs)
+      });
+    }
+
+    function beginQuiz({ mode, lessonId, title, questions }) {
+      quizSession = {
+        mode,
+        lessonId,
+        title,
+        questions,
+        index: 0,
+        score: 0,
+        streak: 0,
+        bestRunStreak: 0,
+        answered: false,
+        history: [],
+        currentOptions: [],
+        timerId: null,
+        timerLeft: 20,
+        autoAdvId: null
+      };
+      showView("quiz");
+      renderQuestion();
+    }
+
+    function exitQuiz() {
+      clearTimers();
+      showView("home");
+    }
+
+    function renderQuestion() {
+      clearTimers();
+      const q = quizSession.questions[quizSession.index];
+      const total = quizSession.questions.length;
+      quizSession.answered = false;
+
+      document.getElementById("quiz-progress-text").textContent = `${quizSession.index + 1} / ${total}`;
+      document.getElementById("quiz-score-text").textContent = `Score: ${quizSession.score}`;
+      document.getElementById("quiz-streak-text").textContent = `🔥 ${quizSession.streak} Streak`;
+
+      // Progress segments
+      document.getElementById("seg-bar").innerHTML = quizSession.questions.map((_, i) => {
+        if (i < quizSession.history.length) {
+          return `<div class="seg ${quizSession.history[i].isCorrect ? "right" : "wrong"}"></div>`;
+        }
+        return `<div class="seg ${i === quizSession.index ? "current" : ""}"></div>`;
+      }).join("");
+
+      document.getElementById("question-tag").textContent = `L${q.lesson} • ${q.tag}`;
+      document.getElementById("question-text").textContent = q.q;
+
+      const codeEl = document.getElementById("question-code");
+      if (q.code) {
+        codeEl.textContent = q.code;
+        codeEl.classList.remove("hidden");
+      } else {
+        codeEl.classList.add("hidden");
+      }
+
+      // Build options (shuffled if enabled)
+      const indexed = q.options.map((text, idx) => ({ text, isRight: idx === q.answer }));
+      quizSession.currentOptions = state.settings.shuffleOptions ? shuffle(indexed) : indexed;
+
+      const grid = document.getElementById("options-grid");
+      grid.innerHTML = quizSession.currentOptions.map((opt, idx) => `
+        <button type="button" class="opt-tile" data-color="${idx}" data-idx="${idx}" onclick="selectOption(${idx})">
+          <span class="opt-key">${idx + 1}</span>
+          <span>${escapeHtml(opt.text)}</span>
+          <span class="opt-badge" id="badge-${idx}"></span>
+        </button>
+      `).join("");
+
+      document.getElementById("feedback-banner").classList.add("hidden");
+
+      // Optional 20s timer
+      const timerTrack = document.getElementById("timer-track");
+      if (state.settings.timerOn) {
+        timerTrack.classList.remove("hidden");
+        quizSession.timerLeft = 20;
+        const fill = document.getElementById("timer-fill");
+        fill.style.width = "100%";
+        quizSession.timerId = setInterval(() => {
+          quizSession.timerLeft = Math.max(0, quizSession.timerLeft - 0.1);
+          fill.style.width = `${(quizSession.timerLeft / 20) * 100}%`;
+          if (quizSession.timerLeft <= 0) {
+            clearInterval(quizSession.timerId);
+            quizSession.timerId = null;
+            if (!quizSession.answered) selectOption(-1, true);
+          }
+        }, 100);
+      } else {
+        timerTrack.classList.add("hidden");
+      }
+    }
+
+    function selectOption(chosenIdx, timedOut = false) {
+      if (quizSession.answered) return;
+      quizSession.answered = true;
+      clearTimers();
+
+      const q = quizSession.questions[quizSession.index];
+      const rightIdx = quizSession.currentOptions.findIndex((o) => o.isRight);
+      const rightText = quizSession.currentOptions[rightIdx].text;
+      const isCorrect = !timedOut && chosenIdx === rightIdx;
+
+      state.totalAnswered += 1;
+      const lessonStat = getLessonStat(q.lesson);
+
+      let pts = 0;
+      if (isCorrect) {
+        state.totalCorrect += 1;
+        quizSession.streak += 1;
+        quizSession.bestRunStreak = Math.max(quizSession.bestRunStreak, quizSession.streak);
+        state.bestStreak = Math.max(state.bestStreak, quizSession.streak);
+        const speedBonus = state.settings.timerOn ? Math.round((quizSession.timerLeft / 20) * 50) : 0;
+        pts = 100 + 10 * Math.min(quizSession.streak, 5) + speedBonus;
+        quizSession.score += pts;
+
+        if (!lessonStat.masteredIds.includes(q.id)) lessonStat.masteredIds.push(q.id);
+        state.missedIds = state.missedIds.filter((id) => id !== q.id);
+        playTone("correct");
+      } else {
+        quizSession.streak = 0;
+        if (!state.missedIds.includes(q.id)) state.missedIds.push(q.id);
+        playTone("wrong");
+      }
+      saveState();
+
+      // Update tiles
+      document.querySelectorAll(".opt-tile").forEach((btn, idx) => {
+        btn.disabled = true;
+        const badge = document.getElementById(`badge-${idx}`);
+        if (idx === rightIdx) {
+          btn.classList.add("is-correct");
+          badge.textContent = isCorrect ? "✓ CORRECT" : "✓ RIGHT ANSWER";
+        } else if (idx === chosenIdx && !isCorrect) {
+          btn.classList.add("is-wrong");
+          badge.textContent = "✕ YOURS";
+        } else {
+          btn.classList.add("dimmed");
+        }
+      });
+
+      document.getElementById("quiz-score-text").textContent = `Score: ${quizSession.score}`;
+      document.getElementById("quiz-streak-text").textContent = `🔥 ${quizSession.streak} Streak`;
+
+      // Record history
+      quizSession.history.push({
+        question: q,
+        chosenText: timedOut ? "(Time's up)" : quizSession.currentOptions[chosenIdx].text,
+        rightText,
+        isCorrect
+      });
+
+      // Update current segment
+      const segs = document.getElementById("seg-bar").children;
+      if (segs[quizSession.index]) {
+        segs[quizSession.index].className = `seg ${isCorrect ? "right" : "wrong"}`;
+      }
+
+      // Show feedback banner
+      const banner = document.getElementById("feedback-banner");
+      banner.className = `feedback-banner ${isCorrect ? "correct" : "wrong"}`;
+      const titleEl = document.getElementById("fb-title");
+      if (isCorrect) {
+        titleEl.textContent = `Correct! +${pts} pts`;
+      } else if (timedOut) {
+        titleEl.textContent = `Time's Up! — Right Answer: ${rightText}`;
+      } else {
+        titleEl.textContent = `Incorrect — Right Answer: ${rightText}`;
+      }
+      document.getElementById("fb-exp").textContent = q.exp;
+
+      const isLast = quizSession.index === quizSession.questions.length - 1;
+      document.getElementById("btn-next-q").textContent = isLast ? "View Results →" : "Next Question →";
+
+      if (state.settings.autoAdvance && !isLast) {
+        quizSession.autoAdvId = setTimeout(nextQuestion, 1900);
+      }
+    }
+
+    function nextQuestion() {
+      clearTimers();
+      if (quizSession.index < quizSession.questions.length - 1) {
+        quizSession.index += 1;
+        renderQuestion();
+      } else {
+        finishQuiz();
+      }
+    }
+
+    function finishQuiz() {
+      const total = quizSession.history.length;
+      const correctCount = quizSession.history.filter((h) => h.isCorrect).length;
+      const wrongCount = total - correctCount;
+      const pct = total ? Math.round((correctCount / total) * 100) : 0;
+
+      if (quizSession.mode === "lesson" && quizSession.lessonId) {
+        const st = getLessonStat(quizSession.lessonId);
+        st.attempts += 1;
+        st.bestPct = Math.max(st.bestPct, pct);
+        saveState();
+      }
+
+      const ring = document.getElementById("score-ring");
+      ring.style.setProperty("--pct", pct);
+      document.getElementById("res-pct").textContent = `${pct}%`;
+
+      let grade = "Keep Grinding!";
+      if (pct >= 90) grade = "Final Exam Ready! 🎉";
+      else if (pct >= 75) grade = "Solid Progress! 💪";
+      else if (pct >= 50) grade = "Getting There! 📚";
+      document.getElementById("res-grade").textContent = grade;
+      document.getElementById("res-subtitle").textContent = quizSession.title;
+
+      document.getElementById("res-stats").innerHTML = `
+        <span class="stat-pill good">✓ Correct: <span class="val">${correctCount}</span></span>
+        <span class="stat-pill miss">✕ Wrong: <span class="val">${wrongCount}</span></span>
+        <span class="stat-pill">Score: <span class="val">${quizSession.score}</span></span>
+        <span class="stat-pill">Best Streak: <span class="val">🔥 ${quizSession.bestRunStreak}</span></span>
+      `;
+
+      document.getElementById("btn-res-retry-missed").classList.toggle("hidden", wrongCount === 0);
+      document.getElementById("btn-res-notes").classList.toggle("hidden", !quizSession.lessonId);
+
+      document.getElementById("review-list").innerHTML = quizSession.history.map((h, i) => `
+        <div class="review-item ${h.isCorrect ? "" : "wrong"}">
+          <p class="review-q">${i + 1}. ${escapeHtml(h.question.q)}</p>
+          <p class="review-ans"><strong>Your answer:</strong> ${escapeHtml(h.chosenText)}</p>
+          ${h.isCorrect ? "" : `<p class="review-ans" style="color: var(--correct);"><strong>Right answer:</strong> ${escapeHtml(h.rightText)}</p>`}
+          <p class="review-exp">${escapeHtml(h.question.exp)}</p>
+        </div>
+      `).join("");
+
+      showView("results");
+    }
+
+    function retryRunMissed() {
+      const missed = quizSession.history.filter((h) => !h.isCorrect).map((h) => h.question);
+      if (!missed.length) return;
+      beginQuiz({
+        mode: "missed",
+        lessonId: quizSession.lessonId,
+        title: `Retry Missed (${missed.length} Qs)`,
+        questions: shuffle(missed)
+      });
+    }
+
+    function playAgain() {
+      if (quizSession.mode === "lesson" && quizSession.lessonId) {
+        startLessonQuiz(quizSession.lessonId);
+      } else if (quizSession.mode === "mock") {
+        startMockExam();
+      } else {
+        startMissedQuiz();
+      }
+    }
+
+    function openLessonNotes(lessonId) {
+      activeNoteFilter = `l${lessonId}`;
+      document.getElementById("notes-search").value = "";
+      showView("notes");
+    }
+
+    function openResultsNotes() {
+      if (quizSession.lessonId) openLessonNotes(quizSession.lessonId);
+      else showView("notes");
+    }
+
+    // NOTES VIEW
+    function renderNotes() {
+      const chips = [
+        { id: "all", label: "All" },
+        ...NOTES_DATA.map((n) => ({ id: n.id, label: n.chip }))
+      ];
+
+      document.getElementById("notes-chips").innerHTML = chips.map((c) => `
+        <button type="button" class="note-chip ${activeNoteFilter === c.id ? "active" : ""}" onclick="setNoteFilter('${c.id}')">${c.label}</button>
+      `).join("");
+
+      const query = (document.getElementById("notes-search").value || "").trim().toLowerCase();
+      const filtered = NOTES_DATA.filter((n) => {
+        if (activeNoteFilter !== "all" && n.id !== activeNoteFilter) return false;
+        if (!query) return true;
+        return (n.title + " " + n.html).toLowerCase().includes(query);
+      });
+
+      const container = document.getElementById("notes-content");
+      if (!filtered.length) {
+        container.innerHTML = `<div class="note-card"><p style="margin:0;color:var(--muted);">No notes match "<strong>${escapeHtml(query)}</strong>". Try another keyword.</p></div>`;
+        return;
+      }
+
+      container.innerHTML = filtered.map((n) => {
+        const isLesson = !!n.lessonId;
+        const checked = isLesson && getLessonStat(n.lessonId).reviewed ? "checked" : "";
+        return `
+          <article class="note-card">
+            <div class="note-card-head">
+              <h2>${escapeHtml(n.title)}</h2>
+              ${isLesson ? `
+                <div class="note-head-actions">
+                  <label class="toggle-chip" style="padding:5px 10px;font-size:0.8rem;">
+                    <input type="checkbox" ${checked} onchange="toggleReviewed(${n.lessonId}, this.checked)" />
+                    <span>Mark as Reviewed</span>
+                  </label>
+                  <button type="button" class="btn btn-primary" style="padding:7px 12px;min-height:36px;font-size:0.82rem;" onclick="startLessonQuiz(${n.lessonId})">Quiz This Lesson →</button>
+                </div>
+              ` : ""}
+            </div>
+            ${n.html}
+          </article>
+        `;
+      }).join("");
+    }
+
+    function setNoteFilter(id) {
+      activeNoteFilter = id;
+      renderNotes();
+    }
+
+    function toggleReviewed(lessonId, checked) {
+      getLessonStat(lessonId).reviewed = checked;
+      saveState();
+    }
+
+    // Keyboard shortcuts for desktop quiz play
+    document.addEventListener("keydown", (e) => {
+      if (document.getElementById("view-quiz").classList.contains("hidden")) return;
+      if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+
+      const key = e.key.toLowerCase();
+      if (!quizSession.answered) {
+        const map = { "1": 0, "2": 1, "3": 2, "4": 3, a: 0, b: 1, c: 2, d: 3 };
+        if (map[key] !== undefined) {
+          e.preventDefault();
+          selectOption(map[key]);
+        }
+      } else if (key === "enter" || key === " ") {
+        e.preventDefault();
+        nextQuestion();
+      }
+    });
+
+    // Boot
+    applyTheme();
+    renderHome();
+  </script></body></html>
